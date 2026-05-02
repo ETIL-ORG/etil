@@ -72,11 +72,13 @@ The §5 claim "Layer A alone: good enough for telemetry…" is **only true if 'L
 
 **What needs rewriting:**
 
-- §5 Layer A description (replace with a {A1, A2, A4} list and an explicit note that "internal facilities for an xt-on-dispatcher pattern" emerge organically with Layer B).
+- §5 Layer A description (replace with a {A1, A2} list — A4 was originally here but `20260502D` §8 folds it into the Service Registry design; see "Revision" note below).
 - §5 "Why both layers" section (the Layer-A-alone use case is real but smaller; Layer B alone is essentially the whole product).
-- §8 decision-gate items (item 2 "pick scope" is moot under the new framing — Layer B is what ships; A1/A2/A4 ship if and when an observability use case names them).
+- §8 decision-gate items (item 2 "pick scope" is moot under the new framing — Layer B is what ships; A1/A2 ship if and when an observability use case names them).
 
 `20260426B` itself does not need to be edited or retired. It remains a useful design-input snapshot. The new design proceeds in `20260502D` and explicitly forwards to `20260426B` for the still-valid sections.
+
+**Revision (after `20260502D` review):** A4 (session-lifecycle route cleanup) was originally classified here as "Layer A — defer to a future doc". `20260502D` §8 + F5 retracts that deferral and folds A4 into the Service Registry design. Reasoning: without A4, services leak Manifold routes by construction whenever a handler installs one (`channel-tap-nats`, `obs-loop-channels`, etc.). A4 was the named fix for this leak; bundling it with the Service Registry design (a) closes the gap structurally rather than as a documentation footnote on handler responsibility, (b) also fixes the broader pre-existing Manifold session-route leak that affects non-service callers (TUI sessions installing taps), and (c) costs little incremental work since the same `RouteOwnership` field + reverse indices serve both the per-service and per-session cleanup paths. **A1 and A2 remain out of scope for this design pass.**
 
 ---
 
@@ -90,7 +92,8 @@ Expected outcomes:
 
 - The "internal facilities" list **will** include something equivalent to A3 (capture subscriber-side stream for tee) and A5 (capture registrant permissions for handler invocation), but framed as Layer B internals, not separately-shipping Layer A items.
 - The "internal facilities" list **may also** include things `20260426B` didn't anticipate — e.g., a per-service handler `ExecutionContext` lifetime model, a request-id-to-promise registry, a reply channel naming convention.
-- A1, A2, A4 will not appear in `20260502D` at all. They become a separate, independent design doc — written if/when a cross-session pub/sub use case emerges (TUI dashboard, audit feed, debug tap subscribing across sessions). The Manifold E2E gate-open declaration unblocks that work too, but it has no current driver.
+- A1, A2 will not appear in `20260502D`. They become a separate, independent design doc — written if/when a cross-session pub/sub use case emerges (TUI dashboard, audit feed, debug tap subscribing across sessions). The Manifold E2E gate-open declaration unblocks that work too, but it has no current driver.
+- **A4** was originally listed here too (deferred), but the channel-cleanup question revealed services need it structurally. `20260502D` §8 + F5 fold A4 into the Service Registry design.
 
 ---
 

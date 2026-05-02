@@ -66,7 +66,7 @@ s" sum" map-get .  # prints 7
 - The handler can publish on Manifold channels during execution (e.g., progress updates) and those publications appear under the registrant's session-id, not the caller's.
 - The handler's `type cr` output goes to **the caller's** TUI (the operator wants visibility on what their service is computing for them) — but only stdout-via-`type`/`emit`-class words; `etil::core::logging` calls go to the registrant's logger (debug logs of a service are operationally the registrant's concern).
 
-The last property is delicate. It means the handler ExecutionContext has split-output semantics: **stdout to the caller, structured-logs to the registrant**. See §10 for the internal facility this implies.
+The last property is delicate. It means the handler ExecutionContext has split-output semantics: **stdout to the caller, structured-logs to the registrant**. See §11 for the internal facility this implies.
 
 ---
 
@@ -169,7 +169,7 @@ private:
 2. Allocate a `ServiceRequest` on the heap. Populate: fresh `request_id`, caller's session-id, `args` (refcount transferred from data stack), deadline (now + `pipeline-wait-timeout!` value or no deadline if 0), `reply_promise`, `caller_stdout`.
 3. Push the request onto `service.queue` via `enqueue()`. Notify the worker thread via `worker_cv.notify_one()`.
 4. Caller obtains `reply_promise->get_future()` and blocks on `wait_until(deadline)`.
-5. Worker pops the request, sets up its ExecutionContext (see §10 for the internal facility this needs), invokes `handler_xt`, expects the handler to call `service-reply` which resolves the promise.
+5. Worker pops the request, sets up its ExecutionContext (see §11 for the internal facility this needs), invokes `handler_xt`, expects the handler to call `service-reply` which resolves the promise.
 6. Caller's `wait_until` returns; caller pops the result map off the future and pushes it on the data stack. `service-call` returns.
 
 **On deadline expiry** (caller-side): caller's future-wait times out. Caller marks the request as cancelled (a flag on `ServiceRequest`); the handler's `service-reply` will silently no-op when it sees the cancellation flag. Caller pushes an empty map (or per the conditional-return convention, `false`) and returns.
@@ -232,7 +232,89 @@ D3 is the cleanest option. Postpone the snapshot mechanism (D1's heavy lift) unt
 
 ---
 
-## 8. RBAC
+## 8. Channel cleanup and route ownership
+
+**Why this section exists:** the original draft of this doc was silent on what happens to Manifold routes a service handler installs (e.g., `channel-tap-nats`, `obs-loop-channels`, `channel-add-transform`). Two real failure modes follow from that silence:
+
+- **Per-service leak.** A handler installs a long-lived route at register-time (e.g., a NATS source the service depends on). When `service-unregister` fires, the source is orphaned — the worker thread exits but the route lives forever.
+- **Per-call leak.** A handler installs a route on every invocation but never removes it. After N calls, the broker holds N orphan routes.
+
+This is not a Service-Registry-specific bug; the broader Manifold surface has the same gap when a regular MCP session ends with routes installed. A4 from `20260426B` §5 was the named fix; `20260502C` §3 originally punted A4 to a future doc. This section **retracts that deferral for A4** and folds it into the Service Registry design, because services are exactly the use case that makes the A4 work load-bearing rather than speculative.
+
+A1 and A2 from `20260426B` §5 remain out of scope per `20260502C` §3.
+
+### 8.1 Route ownership model
+
+Every route registered via `ChannelService::add_route` carries an `owner` discriminator:
+
+```cpp
+enum class RouteOwner : uint8_t {
+    Process,    // hard-wired audit / bootstrap routes; never auto-removed
+    Session,    // installed by a session (TUI, REPL); removed when that session ends
+    Service,    // installed by a service handler; removed when the service unregisters
+};
+
+struct RouteOwnership {
+    RouteOwner kind = RouteOwner::Process;
+    std::string session_id;         // populated for Session and Service
+    uint64_t service_handle = 0;    // populated for Service only
+};
+```
+
+`RouteSpec` gains a `RouteOwnership owner;` field. `add_route(spec, principal)` is extended to accept ownership context; existing callers default to `RouteOwner::Process` for backward compatibility.
+
+### 8.2 How callers determine ownership
+
+Three categories:
+
+- **Process-owned.** C++ code in `default_service.cpp` / `mcp_server.cpp` registers audit and bootstrap routes at server start. These remain immortal. The default `RouteOwner::Process` covers the existing call sites without a code change.
+- **Session-owned.** TIL primitives that wrap `add_route` (`channel-tap-nats`, `obs-loop-channels`, `channel-add-transform`, etc.) read `ctx.session_id()` and pass it as the ownership context. The `ExecutionContext` already carries enough state to identify the calling session — verify the accessor exists at implementation time; if not, the implementation plan adds it.
+- **Service-owned.** When a service handler runs on the per-service worker thread, the `ServiceWorkerContext` (facility F1, see §11) carries both the registrant's `session_id` AND the `service_handle`. Any `add_route` call from inside the handler picks up `RouteOwner::Service` automatically through the same ctx-introspection path. Handlers don't need a new TIL word for this — `channel-tap-nats` and friends DTRT.
+
+### 8.3 Cleanup triggers
+
+**Session destruction** (`Session::~Session()`):
+1. Look up all services owned by this session (registry has a session_id → service_handles index).
+   - Non-detached services: cascade `service-unregister` for each (which triggers their own route cleanup per the next bullet).
+   - Detached services: transfer to anchor session per §7 detach lifecycle.
+2. Look up all routes owned by this session (channel service has a session_id → route_handles index).
+3. `remove_route(handle)` for each. The dispatcher's existing route-removal flow handles the rest.
+
+**Service unregister** (`service-unregister` or via cascade above):
+1. Look up all routes owned by this service-handle.
+2. `remove_route(handle)` for each. Includes both the register-time setup routes and any per-call routes that leaked from this service.
+3. Worker thread join + queue drain, per §7 unregister.
+
+**Detached service whose registrant session ends:**
+1. Routes owned by the service stay; ownership now traces to the anchor session.
+2. Admin (`services_admin` role) can `service-unregister` the detached service, which triggers route cleanup as above.
+
+### 8.4 Per-call leak — bounded but not eliminated
+
+This design bounds per-call route leaks to **the lifetime of the service**, not the lifetime of the process. A handler that installs N routes per call and never removes them piles up N×(call count) routes — but they all disappear at service-unregister. Acceptable for v1.
+
+For services that need per-call cleanup (e.g., handler taps a unique NATS subject per call), the handler is responsible for symmetric `remove_route` at end of call. This matches the existing Manifold pattern: callers of `add_route` are expected to call `remove_route` when done.
+
+If per-call leaks become a real problem in practice, a future facility would be: introspect "routes installed during this `service-call`" via a per-call route-installation set on `ServiceWorkerContext`; auto-remove at handler exit. Defer until benchmarks or operational pain demand it.
+
+### 8.5 Indices required
+
+To make the cleanup triggers efficient, two new reverse indices on `ChannelService`:
+
+- `routes_by_session: hash_map<string, vector<RouteHandle>>` — populated on `add_route` when owner is Session or Service; consulted by session destruction.
+- `routes_by_service: hash_map<uint64_t, vector<RouteHandle>>` — populated on `add_route` when owner is Service; consulted by service unregister.
+
+Indices are mutated under the existing `mu_` mutex on `DefaultChannelService`; no new locking primitives.
+
+### 8.6 What this DOESN'T cover
+
+- **Routes a handler installs into another session's namespace.** A handler that taps a channel pattern matching another session's traffic doesn't leak into the other session's ownership; the route still belongs to the service that installed it. Cross-session impact is a routing concern (A1's `target_session_id`), not an ownership concern.
+- **Loops** (`obs-loop-channels`) — installed via `LoopHandle`, not `RouteHandle`. Loops have their own removal path (`channel-remove-loop`); the same ownership tracking should apply (`LoopOwnership` mirrors `RouteOwnership`). Implementation-time TODO; same design.
+- **Subscriptions** (the `observe()` path that returns a HeapObservable) — not routes. Subscriptions are owned by the HeapObservable refcount; when the subscriber drops the observable, the subscription releases. No additional cleanup needed.
+
+---
+
+## 9. RBAC
 
 New fields in `RolePermissions` (per `20260426B` §5 "Layer B" RBAC sketch, validated):
 
@@ -254,7 +336,7 @@ bool services_admin = false;
 
 ---
 
-## 9. Failure modes
+## 10. Failure modes
 
 | Failure | Detected where | Behavior |
 |---|---|---|
@@ -272,7 +354,7 @@ All caller-facing errors follow `feedback_actionable_errors.md`: include the wor
 
 ---
 
-## 10. Internal facilities that emerge
+## 11. Internal facilities that emerge
 
 This is the section the rethink (`20260502C` §4) said would surface the actual primitives Layer B needs. They are:
 
@@ -304,9 +386,21 @@ Go with P1. `service-reply ( request-id result-map -- )` accepts a request_id ar
 
 Server-internal pseudo-session that owns detached services after their registrant exits. Hold a `SessionBundle` snapshot (per the D3 detach option in §7). v1 limit: anchor session's bundle is empty / standalone-equivalent, so detached services can only do work that doesn't need the registrant's state.
 
+### F5. Route attribution + cascade cleanup (the folded-in A4)
+
+The `RouteSpec::owner` field, the two reverse indices on `ChannelService` (`routes_by_session`, `routes_by_service`), and the cascade-on-destruction logic in `Session::~Session()` and `service-unregister`. Detail in §8.
+
+This was the A4 work item from `20260426B` §5. It was originally classified as "Layer A — independently shippable" and `20260502C` §3 deferred it to a future doc. Folding it into the Service Registry design here is the right call because:
+
+- Without F5, the Service Registry leaks routes by construction whenever a handler installs one (§8 explanation).
+- F5 also fixes the broader Manifold session-route leak that exists today for non-service callers — solving two problems with one set of indices.
+- The implementation cost is small (the indices, the cascade logic, the `RouteOwnership` field on RouteSpec) compared to the design clarity it provides.
+
+A1 (target_session_id route filter) and A2 (channels_cross_session role flag) remain out of scope per `20260502C` §3 — they are independent Layer-A primitives whose use cases are still speculative.
+
 ---
 
-## 11. Open questions (carried into implementation review)
+## 12. Open questions (carried into implementation review)
 
 1. **Wall-clock cancellation inside the handler.** `pipeline-wait-timeout!` bounds the *caller's* wait. The handler thread itself can run forever if the user-code is uncooperative (runaway loop, blocking I/O). v2.15.4's tick-budget machinery applies (every TIL primitive ticks) — but a long native call from a primitive isn't bounded. Acceptable for v1; revisit if a real handler hangs.
 2. **Does the handler ctx need its own `EvolutionEngine` random state?** Sharing state with the owner means parallel calls from different sessions interleave RNG draws non-deterministically. Probably fine (services are not expected to be reproducible in the same way evolution runs are), but worth testing for deterministic-fitness use cases.
@@ -318,7 +412,7 @@ Server-internal pseudo-session that owns detached services after their registran
 
 ---
 
-## 12. Forward path
+## 13. Forward path
 
 The next document is the implementation plan (separate file, written *after* this design is reviewed). It will:
 
@@ -330,13 +424,15 @@ The next document is the implementation plan (separate file, written *after* thi
 
 ---
 
-## 13. Summary
+## 14. Summary
 
 - One subsystem: **Service Registry**, namespace `etil::services`.
 - Backed by per-service worker threads and `moodycamel::ConcurrentQueue`.
 - Replies via `std::promise`, not Manifold channels (eliminates a hop on the hot path).
 - 8 TIL words: `service-{register, unregister, detach, call, call-async, reply, list, stats}`.
 - 5 new RBAC fields in `RolePermissions`.
-- 4 internal facilities (F1 worker ctx factory, F2 request-id-to-promise via thread-local, F3 — nothing, F4 anchor session for detached).
+- **5 internal facilities** (F1 worker ctx factory, F2 request-id-to-promise via thread-local, F3 — nothing, F4 anchor session for detached, F5 route attribution + cascade cleanup).
+- **Channel cleanup is structural** (§8): every route knows its owner (Process / Session / Service); session destruction cascades through services and routes; service unregister cascades through routes.
 - The "Layer A" items A3 and A5 from `20260426B` §5 do not appear separately; their conceptual content is folded into F1 (the per-handler ctx factory).
-- A1, A2, A4 from `20260426B` §5 are out of scope for this design entirely; future independent doc if needed.
+- **A4 (session-lifecycle route cleanup) IS folded into this design** as F5 / §8 — retracts the A4 deferral in `20260502C` §3.
+- A1 (target_session_id) and A2 (channels_cross_session) from `20260426B` §5 remain out of scope; future independent doc if needed.
