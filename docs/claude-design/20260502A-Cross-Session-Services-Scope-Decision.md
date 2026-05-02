@@ -1,7 +1,8 @@
 # Cross-Session Services — Scope Decision
 
 **Date:** 2026-05-02
-**Status:** Decision doc satisfying §8 items 1–2 of `20260426B`; tees up items 3–5
+**Status:** **SUPERSEDED 2026-05-02** by `20260502C-Cross-Session-Services-Design-Rethink.md`. The §1 use-case decision and the §3 benchmark / license-audit prerequisites still hold; the §2 three-phase scope (Layer A subset → Layer B → Layer A remainder) is obsolete because A3 and A5 turned out to be Layer B internals, not independently-shippable Layer A items. See `20260502C` §3 for the layering critique and §6 for which decisions carry forward.
+**Original status:** Decision doc satisfying §8 items 1–2 of `20260426B`; tees up items 3–5
 **Audience:** ETIL server / Manifold authors
 **Related:**
 - `20260426A-Manifold-Cross-Session-ITC-Survey.md` (gap analysis)

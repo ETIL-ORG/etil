@@ -1,7 +1,8 @@
 # Cross-Session Services — Phases 1–3 Implementation Plan
 
 **Date:** 2026-05-02
-**Status:** Implementation plan; supersedes the per-phase plan tee-up in `20260502A` §4 (all three phases ship on one branch instead)
+**Status:** **SUPERSEDED 2026-05-02 (never implemented)** by `20260502C-Cross-Session-Services-Design-Rethink.md`. This plan was premised on Layer A items A3 and A5 being independently-shippable Phase 1 work; a code-grounded read showed they have no consumer until Layer B's service handler exists, so the entire phase model collapses. A new implementation plan will be drafted only after `20260502D` (Layer-B-from-scratch design) is reviewed. No code from this plan was ever committed.
+**Original status:** Implementation plan; supersedes the per-phase plan tee-up in `20260502A` §4 (all three phases ship on one branch instead)
 **Audience:** ETIL server / Manifold authors / future me
 **Related:**
 - `20260426A-Manifold-Cross-Session-ITC-Survey.md` (gap analysis)
