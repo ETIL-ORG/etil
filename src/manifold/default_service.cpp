@@ -225,6 +225,23 @@ public:
         {
             absl::MutexLock lock(&mu_);
             routes_.emplace(state->handle.id, state);
+            // Populate reverse indices for cascade cleanup. Process-owned
+            // routes (the default for backward compatibility with audit
+            // and bootstrap routes) are not indexed — they're immortal.
+            const auto& owner = state->spec.owner;
+            if (owner.kind == RouteOwner::Session && !owner.session_id.empty()) {
+                routes_by_session_[owner.session_id].push_back(state->handle);
+            } else if (owner.kind == RouteOwner::Service) {
+                if (owner.service_handle != 0) {
+                    routes_by_service_[owner.service_handle].push_back(state->handle);
+                }
+                if (!owner.session_id.empty()) {
+                    // Also index by session so registrant-session destruction
+                    // cascades through to service-owned routes for non-detached
+                    // services.
+                    routes_by_session_[owner.session_id].push_back(state->handle);
+                }
+            }
         }
 
         // Best-effort static cycle detection (doc B §20.6). Emit a
@@ -252,7 +269,57 @@ public:
             return;
         }
         absl::MutexLock lock(&mu_);
-        routes_.erase(handle.id);
+        auto it = routes_.find(handle.id);
+        if (it == routes_.end()) return;
+        // Maintain reverse-index symmetry with add_route's population.
+        const auto& owner = it->second->spec.owner;
+        auto erase_handle = [&](std::vector<RouteHandle>& v) {
+            v.erase(std::remove_if(v.begin(), v.end(),
+                        [&](const RouteHandle& h) { return h == handle; }),
+                    v.end());
+        };
+        if (owner.kind == RouteOwner::Session && !owner.session_id.empty()) {
+            auto sit = routes_by_session_.find(owner.session_id);
+            if (sit != routes_by_session_.end()) {
+                erase_handle(sit->second);
+                if (sit->second.empty()) routes_by_session_.erase(sit);
+            }
+        } else if (owner.kind == RouteOwner::Service) {
+            if (owner.service_handle != 0) {
+                auto svit = routes_by_service_.find(owner.service_handle);
+                if (svit != routes_by_service_.end()) {
+                    erase_handle(svit->second);
+                    if (svit->second.empty()) routes_by_service_.erase(svit);
+                }
+            }
+            if (!owner.session_id.empty()) {
+                auto sit = routes_by_session_.find(owner.session_id);
+                if (sit != routes_by_session_.end()) {
+                    erase_handle(sit->second);
+                    if (sit->second.empty()) routes_by_session_.erase(sit);
+                }
+            }
+        }
+        routes_.erase(it);
+    }
+
+    // Cascade-cleanup accessors — return snapshots of the handles owned
+    // by a given session or service. Callers iterate the returned vector
+    // and call remove_route() on each. See 20260502D §8.3.
+    std::vector<RouteHandle> routes_for_session(
+        std::string_view session_id) const override {
+        absl::MutexLock lock(&mu_);
+        auto it = routes_by_session_.find(std::string(session_id));
+        if (it == routes_by_session_.end()) return {};
+        return it->second;  // copy
+    }
+
+    std::vector<RouteHandle> routes_for_service(
+        uint64_t service_handle) const override {
+        absl::MutexLock lock(&mu_);
+        auto it = routes_by_service_.find(service_handle);
+        if (it == routes_by_service_.end()) return {};
+        return it->second;
     }
 
     std::shared_ptr<etil::core::HeapObservable>
@@ -667,6 +734,16 @@ private:
 
     mutable absl::Mutex mu_;
     std::unordered_map<uint64_t, std::shared_ptr<RouteState>> routes_ ABSL_GUARDED_BY(mu_);
+
+    // Reverse indices for cascade cleanup (per 20260502D §8.5).
+    // Populated on add_route when spec.owner.kind != Process; consulted
+    // by Session::~Session() (routes_for_session) and ServiceRegistry::
+    // unregister (routes_for_service). Both share mu_ — mutated only
+    // alongside routes_.
+    absl::flat_hash_map<std::string, std::vector<RouteHandle>>
+        routes_by_session_ ABSL_GUARDED_BY(mu_);
+    absl::flat_hash_map<uint64_t, std::vector<RouteHandle>>
+        routes_by_service_ ABSL_GUARDED_BY(mu_);
 
     /// Phase 5a.5 — producer-keyed channel registry (doc B §24.2).
     /// Keyed by channel name; updated once per successful publish()

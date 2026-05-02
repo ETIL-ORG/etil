@@ -38,6 +38,32 @@ enum class DeliveryMode : uint8_t {
     InlineBounded = 2,
 };
 
+/// Who installed a route. Drives the cascade-cleanup logic in
+/// Session::~Session() and ServiceRegistry::unregister so routes don't
+/// outlive their installer. See docs/claude-design/20260502D-Service-
+/// Registry-Design.md §8.
+enum class RouteOwner : uint8_t {
+    /// Hard-wired bootstrap / audit routes installed by C++ code at server
+    /// start. Never auto-removed; default for backward compatibility with
+    /// the existing add_route(spec, principal) signature.
+    Process = 0,
+    /// Installed by a session (TUI / REPL via channel-tap-nats etc.).
+    /// Removed when that session ends.
+    Session = 1,
+    /// Installed by a service handler running on the per-service worker
+    /// thread. Removed when the service unregisters (which itself
+    /// cascades on session destruction unless the service is detached).
+    Service = 2,
+};
+
+/// Ownership context attached to every RouteSpec; populated by the TIL
+/// primitive that wraps add_route based on the calling ExecutionContext.
+struct RouteOwnership {
+    RouteOwner kind = RouteOwner::Process;
+    std::string session_id;        // populated for Session and Service
+    uint64_t service_handle = 0;   // populated for Service only
+};
+
 /// What to drop on RingBuffered overflow.
 enum class OverflowPolicy : uint8_t {
     /// Drop the oldest buffered message (keep newest). Default —
@@ -73,6 +99,13 @@ struct RouteSpec {
     /// local-echo amplification; leave it false (default) for
     /// ordinary local publishes.
     bool reject_own_origin = false;
+
+    /// Who installed this route. Drives cascade cleanup. Defaults to
+    /// Process so existing call sites in C++ code (audit + bootstrap
+    /// routes) keep their immortal semantics without modification.
+    /// TIL-side primitives that wrap add_route populate this from the
+    /// calling ExecutionContext. See 20260502D §8.
+    RouteOwnership owner;
 };
 
 /// Opaque handle returned by add_route. Passed to remove_route and to

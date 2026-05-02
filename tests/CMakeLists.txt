@@ -25,6 +25,7 @@ add_executable(etil_tests
     unit/test_manifold_loop_registry.cpp
     unit/test_manifold_loop_til.cpp
     unit/test_manifold_loop_til_file.cpp
+    unit/test_route_ownership.cpp
     unit/test_execution_context_channels.cpp
     unit/test_word_impl.cpp
     unit/test_dictionary.cpp

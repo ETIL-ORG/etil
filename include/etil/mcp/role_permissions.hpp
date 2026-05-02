@@ -12,6 +12,18 @@
 
 namespace etil::mcp {
 
+/// Pattern-based grant for cross-session service calls. Mirrors
+/// etil::manifold::ChannelGrant's shape but with a single allow/deny bit
+/// (services have no actions bitmask — call is the only operation a
+/// caller performs; register/detach/admin are separate role bits).
+/// See docs/claude-design/20260502D-Service-Registry-Design.md §9.
+struct ServiceGrant {
+    enum class Effect : uint8_t { Allow = 0, Deny = 1 };
+
+    std::string pattern;             // e.g. "math.*", "corpus.lookup.**"
+    Effect      effect  = Effect::Allow;
+};
+
 /// Per-role permission set covering 7 resource domains.
 ///
 /// Plain data struct — no #ifdef guards, no JWT dependencies.
@@ -74,6 +86,13 @@ struct RolePermissions {
     bool receive_cancelled           = true;    // etil.mcp.in.cancelled
     bool receive_roots_changed       = false;   // etil.mcp.in.roots.changed
     int  mcp_subscribe_quota         = 10;      // concurrent mcp-on-* subscriptions
+
+    // --- Cross-Session Services (Layer B per 20260502D §9) ---
+    bool services_enabled  = false;             // primary on/off master switch
+    bool services_register = false;             // may register a service at all
+    bool services_detach   = false;             // may detach (service outlives session)
+    std::vector<ServiceGrant> services_call_grants;  // pattern + allow/deny
+    bool services_admin    = false;             // list/stats/admin operations
 };
 
 } // namespace etil::mcp

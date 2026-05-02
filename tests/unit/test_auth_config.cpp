@@ -183,4 +183,93 @@ TEST(AuthConfigChannels, RolesToJsonRoundTrip) {
                 static_cast<uint8_t>(ChannelAction::Write));
 }
 
+// --- Cross-Session Services (per 20260502D §9 / 20260502E §5) ---
+
+using etil::mcp::ServiceGrant;
+
+TEST(AuthConfigServices, ParseServiceFlagsAllOff) {
+    nlohmann::json j = nlohmann::json::object();
+    auto perms = AuthConfig::parse_role_permissions(j);
+    EXPECT_FALSE(perms.services_enabled);
+    EXPECT_FALSE(perms.services_register);
+    EXPECT_FALSE(perms.services_detach);
+    EXPECT_FALSE(perms.services_admin);
+    EXPECT_TRUE(perms.services_call_grants.empty());
+}
+
+TEST(AuthConfigServices, ParseServiceFlagsAllOn) {
+    nlohmann::json j = {
+        {"services_enabled",  true},
+        {"services_register", true},
+        {"services_detach",   true},
+        {"services_admin",    true},
+    };
+    auto perms = AuthConfig::parse_role_permissions(j);
+    EXPECT_TRUE(perms.services_enabled);
+    EXPECT_TRUE(perms.services_register);
+    EXPECT_TRUE(perms.services_detach);
+    EXPECT_TRUE(perms.services_admin);
+}
+
+TEST(AuthConfigServices, ParseServiceCallGrantsAllowDeny) {
+    nlohmann::json j = {
+        {"services_call_grants", nlohmann::json::array({
+            {{"pattern", "math.*"}},                       // default Allow
+            {{"pattern", "corpus.**"}, {"effect", "allow"}},
+            {{"pattern", "secret.*"}, {"effect", "deny"}},
+        })},
+    };
+    auto perms = AuthConfig::parse_role_permissions(j);
+    ASSERT_EQ(perms.services_call_grants.size(), 3u);
+    EXPECT_EQ(perms.services_call_grants[0].pattern, "math.*");
+    EXPECT_EQ(perms.services_call_grants[0].effect, ServiceGrant::Effect::Allow);
+    EXPECT_EQ(perms.services_call_grants[1].pattern, "corpus.**");
+    EXPECT_EQ(perms.services_call_grants[1].effect, ServiceGrant::Effect::Allow);
+    EXPECT_EQ(perms.services_call_grants[2].pattern, "secret.*");
+    EXPECT_EQ(perms.services_call_grants[2].effect, ServiceGrant::Effect::Deny);
+}
+
+TEST(AuthConfigServices, ParseServiceCallGrantsSkipsInvalidEntries) {
+    nlohmann::json j = {
+        {"services_call_grants", nlohmann::json::array({
+            nlohmann::json::object(),                                // missing pattern
+            {{"pattern", "ok.one"}},                                 // valid
+            {{"pattern", "bad.effect"}, {"effect", "maybe"}},        // unrecognized effect → skip
+            {{"pattern", "ok.two"}, {"effect", "deny"}},             // valid deny
+        })},
+    };
+    auto perms = AuthConfig::parse_role_permissions(j);
+    ASSERT_EQ(perms.services_call_grants.size(), 2u);
+    EXPECT_EQ(perms.services_call_grants[0].pattern, "ok.one");
+    EXPECT_EQ(perms.services_call_grants[1].pattern, "ok.two");
+    EXPECT_EQ(perms.services_call_grants[1].effect, ServiceGrant::Effect::Deny);
+}
+
+TEST(AuthConfigServices, RoundTripPreservesServiceFields) {
+    // Build perms with services_* set, serialize via roles_to_json,
+    // then re-parse. Verify all fields survive the round-trip.
+    AuthConfig cfg;
+    RolePermissions p;
+    p.services_enabled = true;
+    p.services_register = true;
+    p.services_detach = false;
+    p.services_admin = true;
+    p.services_call_grants.push_back({"math.*", ServiceGrant::Effect::Allow});
+    p.services_call_grants.push_back({"secret.**", ServiceGrant::Effect::Deny});
+    cfg.roles["test_role"] = std::move(p);
+
+    auto j = cfg.roles_to_json();
+    auto rt = AuthConfig::parse_role_permissions(j["roles"]["test_role"]);
+
+    EXPECT_TRUE(rt.services_enabled);
+    EXPECT_TRUE(rt.services_register);
+    EXPECT_FALSE(rt.services_detach);
+    EXPECT_TRUE(rt.services_admin);
+    ASSERT_EQ(rt.services_call_grants.size(), 2u);
+    EXPECT_EQ(rt.services_call_grants[0].pattern, "math.*");
+    EXPECT_EQ(rt.services_call_grants[0].effect, ServiceGrant::Effect::Allow);
+    EXPECT_EQ(rt.services_call_grants[1].pattern, "secret.**");
+    EXPECT_EQ(rt.services_call_grants[1].effect, ServiceGrant::Effect::Deny);
+}
+
 #endif  // ETIL_JWT_ENABLED

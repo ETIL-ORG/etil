@@ -127,6 +127,16 @@ public:
     virtual void remove_route(RouteHandle handle,
                               const etil::mcp::RolePermissions* principal = nullptr) = 0;
 
+    /// Cascade-cleanup accessors (per 20260502D §8.3). Return a snapshot
+    /// of the handles owned by the given session_id or service_handle.
+    /// Callers iterate the result and call remove_route() on each.
+    /// Routes installed with RouteOwner::Process (the default for legacy
+    /// add_route call sites) never appear in either index.
+    virtual std::vector<RouteHandle>
+        routes_for_session(std::string_view session_id) const = 0;
+    virtual std::vector<RouteHandle>
+        routes_for_service(uint64_t service_handle) const = 0;
+
     /// Obtain a HeapObservable that fires each time a message matching
     /// `channel_pattern` is published. Full wiring lands in Phase 2;
     /// Phase 1 returns nullptr (observable_sink available as a stub).

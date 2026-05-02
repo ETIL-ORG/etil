@@ -125,6 +125,45 @@ void read_channel_grants(const nlohmann::json& obj, const char* key,
     }
 }
 
+/// Parse "services_call_grants": [ { pattern, effect } ] into a
+/// vector<ServiceGrant>. Mirrors read_channel_grants but without the
+/// actions bitmask (services have a single allow/deny per pattern,
+/// per 20260502D §9). Missing `effect` defaults to "allow"; an entry
+/// missing pattern is skipped.
+void read_service_grants(const nlohmann::json& obj, const char* key,
+                         std::vector<etil::mcp::ServiceGrant>& out) {
+    using etil::mcp::ServiceGrant;
+    if (!obj.contains(key) || !obj[key].is_array()) return;
+    for (const auto& elem : obj[key]) {
+        if (!elem.is_object()) continue;
+        if (!elem.contains("pattern") || !elem["pattern"].is_string()) continue;
+        ServiceGrant g;
+        g.pattern = elem["pattern"].get<std::string>();
+        g.effect = ServiceGrant::Effect::Allow;
+        if (elem.contains("effect") && elem["effect"].is_string()) {
+            const auto s = elem["effect"].get<std::string>();
+            if (s == "deny")  g.effect = ServiceGrant::Effect::Deny;
+            else if (s != "allow") continue;  // unrecognized → skip whole entry
+        }
+        out.push_back(std::move(g));
+    }
+}
+
+/// Serialize vector<ServiceGrant> back to JSON, symmetric with
+/// read_service_grants above.
+nlohmann::json service_grants_to_json(
+    const std::vector<etil::mcp::ServiceGrant>& grants) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& g : grants) {
+        nlohmann::json j;
+        j["pattern"] = g.pattern;
+        j["effect"] = (g.effect == etil::mcp::ServiceGrant::Effect::Deny)
+                          ? "deny" : "allow";
+        arr.push_back(std::move(j));
+    }
+    return arr;
+}
+
 /// Serialize a vector<ChannelGrant> back to JSON, symmetric with
 /// read_channel_grants above.
 nlohmann::json channel_grants_to_json(
@@ -243,6 +282,14 @@ void parse_roles(AuthConfig& config, const nlohmann::json& j) {
                       perms.receive_roots_changed);
             read_int(role_json, "mcp_subscribe_quota",
                      perms.mcp_subscribe_quota);
+
+            // --- Cross-Session Services (Layer B per 20260502D §9) ---
+            read_bool(role_json, "services_enabled", perms.services_enabled);
+            read_bool(role_json, "services_register", perms.services_register);
+            read_bool(role_json, "services_detach",   perms.services_detach);
+            read_service_grants(role_json, "services_call_grants",
+                                perms.services_call_grants);
+            read_bool(role_json, "services_admin",    perms.services_admin);
 
             config.roles[role_name] = std::move(perms);
         }
@@ -423,6 +470,12 @@ AuthConfig::parse_role_permissions(const nlohmann::json& j) {
     read_bool(j, "receive_cancelled", perms.receive_cancelled);
     read_bool(j, "receive_roots_changed", perms.receive_roots_changed);
     read_int(j, "mcp_subscribe_quota", perms.mcp_subscribe_quota);
+    // Cross-Session Services
+    read_bool(j, "services_enabled", perms.services_enabled);
+    read_bool(j, "services_register", perms.services_register);
+    read_bool(j, "services_detach", perms.services_detach);
+    read_service_grants(j, "services_call_grants", perms.services_call_grants);
+    read_bool(j, "services_admin", perms.services_admin);
     return perms;
 }
 
@@ -472,6 +525,12 @@ nlohmann::json role_to_json(const RolePermissions& p) {
     j["receive_cancelled"] = p.receive_cancelled;
     j["receive_roots_changed"] = p.receive_roots_changed;
     j["mcp_subscribe_quota"] = p.mcp_subscribe_quota;
+    // Cross-Session Services
+    j["services_enabled"] = p.services_enabled;
+    j["services_register"] = p.services_register;
+    j["services_detach"] = p.services_detach;
+    j["services_call_grants"] = service_grants_to_json(p.services_call_grants);
+    j["services_admin"] = p.services_admin;
     return j;
 }
 
