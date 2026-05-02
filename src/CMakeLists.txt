@@ -168,6 +168,14 @@ if(ETIL_BUILD_AMQP_SINK)
     target_compile_definitions(etil PUBLIC ETIL_AMQP_SINK_ENABLED)
 endif()
 
+# Cross-session Service Registry (etil::services) — moodycamel ConcurrentQueue
+# is header-only. The dependency surface lands in v2.16.1; the actual
+# subsystem sources land in subsequent phases (v2.16.3+).
+if(ETIL_BUILD_SERVICES)
+    target_include_directories(etil PUBLIC ${moodycamel_concurrentqueue_SOURCE_DIR})
+    target_compile_definitions(etil PUBLIC ETIL_SERVICES_ENABLED)
+endif()
+
 # Linear algebra primitives — always compiled, backend selected by target
 target_sources(etil PRIVATE
     core/matrix_primitives.cpp

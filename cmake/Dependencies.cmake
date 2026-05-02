@@ -402,6 +402,22 @@ if(ETIL_BUILD_AMQP_SINK AND NOT ETIL_WASM_TARGET)
     endif()
 endif()
 
+# moodycamel ConcurrentQueue — header-only MPMC queue (BSD-2-Clause / Boost
+# dual-licensed). Used by the cross-session Service Registry's per-service
+# request queue (etil::services). License audit complete 2026-05-02:
+# upstream LICENSE.md vendored under LICENSES/moodycamel-concurrentqueue.LICENSE;
+# inbound=outbound contributor convention (no CONTRIBUTING / no CLA).
+if(ETIL_BUILD_SERVICES AND NOT ETIL_WASM_TARGET)
+    include(FetchContent)
+    FetchContent_Declare(
+        moodycamel_concurrentqueue
+        URL https://github.com/cameron314/concurrentqueue/archive/refs/tags/v1.0.4.tar.gz
+        URL_HASH SHA256=87fbc9884d60d0d4bf3462c18f4c0ee0a9311d0519341cac7cbd361c885e5281
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(moodycamel_concurrentqueue)
+endif()
+
 # Optional: jemalloc for better memory performance
 if(ETIL_USE_JEMALLOC)
     find_package(PkgConfig REQUIRED)
