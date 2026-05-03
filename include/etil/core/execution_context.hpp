@@ -23,6 +23,7 @@ namespace etil::mcp { struct RolePermissions; }
 namespace etil::selection { class SelectionEngine; }
 namespace etil::evolution { class EvolutionEngine; }
 namespace etil::manifold { class ChannelService; }
+namespace etil::services { class ServiceManager; }
 
 namespace etil::core
 {
@@ -331,6 +332,12 @@ namespace etil::core {
         etil::manifold::ChannelService* channels() const { return channels_; }
         void set_channels(etil::manifold::ChannelService* c);
 
+        // Cross-session Service Manager (non-owning, nullptr disables
+        // <evaluate> / <'> and the rest of the service-* TIL surface).
+        // Installed per-call by the MCP layer parallel to channels().
+        etil::services::ServiceManager* services() const { return services_; }
+        void set_services(etil::services::ServiceManager* s) { services_ = s; }
+
         // Session ID associated with this context, for origin stamping on
         // outbound channel messages. Empty when not set.
         const std::string& session_id() const { return session_id_; }
@@ -520,6 +527,9 @@ namespace etil::core {
 
         // Manifold channel service (non-owning; nullptr disables channel-* ops)
         etil::manifold::ChannelService* channels_ = nullptr;
+
+        // Cross-session Service Manager (non-owning; nullptr disables service-* ops)
+        etil::services::ServiceManager* services_ = nullptr;
 
         // Session id for origin stamping on outbound messages
         std::string session_id_;

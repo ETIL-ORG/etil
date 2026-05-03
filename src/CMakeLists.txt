@@ -95,6 +95,19 @@ set(ETIL_UTILS_SOURCES
     # Utils sources will go here
 )
 
+# Cross-session Service Manager sources (Phase 3+ of 20260502G).
+# Gated on ETIL_BUILD_SERVICES — adds the manager's bundle holder and
+# the TIL primitives that compile/look-up against the services-bundle's
+# Dictionary. Not WASM-compatible (services need threading; Phase 4
+# adds the drain thread).
+set(ETIL_SERVICES_SOURCES "")
+if(ETIL_BUILD_SERVICES AND NOT ETIL_WASM_TARGET)
+    list(APPEND ETIL_SERVICES_SOURCES
+        services/service_manager.cpp
+        services/service_primitives.cpp
+    )
+endif()
+
 # Main library
 add_library(etil
     ${ETIL_CORE_SOURCES}
@@ -103,7 +116,12 @@ add_library(etil
     ${ETIL_JIT_SOURCES}
     ${ETIL_UTILS_SOURCES}
     ${ETIL_MANIFOLD_SOURCES}
+    ${ETIL_SERVICES_SOURCES}
 )
+
+if(ETIL_BUILD_SERVICES AND NOT ETIL_WASM_TARGET)
+    target_compile_definitions(etil PUBLIC ETIL_SERVICES_ENABLED)
+endif()
 
 target_include_directories(etil
     PUBLIC

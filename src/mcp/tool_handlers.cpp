@@ -30,6 +30,10 @@
 #include "etil/aaa/audit_log.hpp"
 #endif
 
+#ifdef ETIL_SERVICES_ENABLED
+#include "etil/services/service_manager.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -518,6 +522,9 @@ nlohmann::json McpServer::tool_interpret(const nlohmann::json& params) {
     auto* channels = channels_.get();
     ctx.set_channels(channels);
     ctx.set_session_id(session_id);
+#ifdef ETIL_SERVICES_ENABLED
+    ctx.set_services(services_.get());
+#endif
     ctx.set_notification_sender([channels, session_id](const std::string& msg) {
         if (!channels) return;  // standalone path without channels — shouldn't happen
         etil::manifold::Message m;
@@ -573,6 +580,9 @@ nlohmann::json McpServer::tool_interpret(const nlohmann::json& params) {
     ctx.clear_targeted_notification_sender();
     ctx.set_channels(nullptr);
     ctx.set_session_id("");
+#ifdef ETIL_SERVICES_ENABLED
+    ctx.set_services(nullptr);
+#endif
     ctx.reset_limits();
 
     // Check dictionary concept count limit
