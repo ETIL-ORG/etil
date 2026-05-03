@@ -369,9 +369,19 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
         }
         entry_ptr = it->second.get();
         // Bump in_flight under services_mu_ so unregister can't race
-        // with a concurrent dispatch_one. (Phase 5 will tighten the
-        // race story; for Phase 4 the simple lock is enough.)
+        // with a concurrent dispatch_one.
         entry_ptr->in_flight.fetch_add(1, std::memory_order_relaxed);
+        // Optimistic total_handled bump (release ordering): we want
+        // `<stats> total_handled` queried by a caller that has just
+        // observed the reply to already see the increment, even on
+        // the async path where the drain thread runs the handler.
+        // Without this, total_handled trails reply visibility — the
+        // handler publishes its reply *inside* invoke_handler, so by
+        // the time the caller's pop_wait wakes there's a race
+        // window where total_handled is still its prior value.
+        // On handler failure (ok==false) we roll this back below
+        // and bump total_failed instead.
+        entry_ptr->total_handled.fetch_add(1, std::memory_order_release);
     }
 
     bool ok = false;
@@ -390,10 +400,13 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
 
     entry_ptr->in_flight.fetch_sub(1, std::memory_order_relaxed);
     if (ok) {
-        entry_ptr->total_handled.fetch_add(1, std::memory_order_relaxed);
+        // total_handled already incremented above.
         audit(kAuditCalled, req.service_name,
               "request_id=" + req.request_id + " caller=" + req.caller_session_id);
     } else {
+        // Roll back the optimistic total_handled bump and record the
+        // failure on the dedicated counter.
+        entry_ptr->total_handled.fetch_sub(1, std::memory_order_relaxed);
         entry_ptr->total_failed.fetch_add(1, std::memory_order_relaxed);
         audit(kAuditFailed, req.service_name,
               "request_id=" + req.request_id + " caller=" + req.caller_session_id);
