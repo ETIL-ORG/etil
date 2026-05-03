@@ -15,6 +15,12 @@
 //   <call>       ( name-str args-map -- result-map )
 //   <reply>      ( request-id-str result-map -- )
 //
+// Phase 6 (v2.16.7):
+//   <call-async> ( name-str args-map -- request-id-str reply-obs )
+//   <detach>     ( handle -- )
+//   <list>       ( -- array-of-maps )
+//   <stats>      ( name-str -- map )
+//
 // All words require services_enabled in the caller's RolePermissions.
 // Standalone (no permissions set) is permitted.
 //
@@ -54,5 +60,33 @@ bool prim_svc_call(etil::core::ExecutionContext& ctx);
 /// the thread-local current request) but logs a warning if it's
 /// non-empty and doesn't match. Permission: services_enabled.
 bool prim_svc_reply(etil::core::ExecutionContext& ctx);
+
+/// <call-async> ( name-str args-map -- request-id-str reply-obs )
+/// Non-blocking variant of <call>. Subscribes to the reply channel,
+/// publishes the request, and returns immediately with the request-id
+/// and a HeapObservable channel-subscription. The caller drains it
+/// via the standard obs-* surface; each emitted message is a HeapMap
+/// with a `payload` key holding the JSON-encoded result map.
+/// Permission: services_enabled AND services_call_grants matches.
+bool prim_svc_call_async(etil::core::ExecutionContext& ctx);
+
+/// <detach> ( handle -- )
+/// Mark the registered service as outliving its registrant's session
+/// (502F §10). Permission: services_enabled AND (owner OR
+/// services_admin).
+bool prim_svc_detach(etil::core::ExecutionContext& ctx);
+
+/// <list> ( -- array-of-maps )
+/// Returns an array of per-service stat maps. Each element has keys
+/// {handle, name, owner_session_id, detached, in_flight,
+///  total_handled, total_failed, created_at_us}.
+/// Permission: services_enabled (any session may list in v1).
+bool prim_svc_list(etil::core::ExecutionContext& ctx);
+
+/// <stats> ( name-str -- map )
+/// Returns a single service's stat map (same shape as <list>'s
+/// elements). On miss, returns {error: "not-found", name: <name>}.
+/// Permission: services_enabled.
+bool prim_svc_stats(etil::core::ExecutionContext& ctx);
 
 } // namespace etil::services

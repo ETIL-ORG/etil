@@ -169,11 +169,13 @@ public:
     /// True if the named service is registered.
     bool has_service(const std::string& name) const;
 
-    /// Snapshot of an entry's counters — for tests and Phase 6 <stats>.
-    /// Returns false if the named service is not registered. The
-    /// out-pointer fields are populated by value (copying atomics).
+    /// Snapshot of an entry's counters — for tests and Phase 6
+    /// <stats> / <list>. Returns false if the named service is not
+    /// registered. The out-pointer fields are populated by value
+    /// (copying atomics).
     struct EntryStats {
         ServiceHandle handle = 0;
+        std::string name;
         std::string owner_session_id;
         bool detached = false;
         int64_t created_at_us = 0;
@@ -182,6 +184,11 @@ public:
         uint64_t total_failed = 0;
     };
     bool stats_for(const std::string& name, EntryStats& out) const;
+
+    /// Mark a registered service as detached — its handler outlives
+    /// its registrant's session per 502F §10. Returns false on
+    /// unknown handle. Audits etil.aaa.audit.service.detached.
+    bool set_detached(ServiceHandle handle);
 
     /// Synchronous dispatch entry point — bypasses the wildcard
     /// queue. Used by C++ unit tests so the thread of execution is

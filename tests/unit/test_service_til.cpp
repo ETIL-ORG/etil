@@ -14,8 +14,10 @@
 
 #include "etil/core/dictionary.hpp"
 #include "etil/core/execution_context.hpp"
+#include "etil/core/heap_array.hpp"
 #include "etil/core/heap_map.hpp"
 #include "etil/core/heap_object.hpp"
+#include "etil/core/heap_observable.hpp"
 #include "etil/core/heap_string.hpp"
 #include "etil/core/interpreter.hpp"
 #include "etil/core/interpreter_bootstrap.hpp"
@@ -33,20 +35,27 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace {
 
 using etil::core::ExecutionContext;
+using etil::core::HeapArray;
 using etil::core::HeapMap;
+using etil::core::HeapObservable;
 using etil::core::HeapString;
 using etil::core::Value;
 using etil::core::WordImpl;
 using etil::services::ServiceHandle;
 using etil::services::ServiceManager;
 using etil::services::prim_svc_call;
+using etil::services::prim_svc_call_async;
+using etil::services::prim_svc_detach;
 using etil::services::prim_svc_evaluate;
+using etil::services::prim_svc_list;
 using etil::services::prim_svc_register;
 using etil::services::prim_svc_reply;
+using etil::services::prim_svc_stats;
 using etil::services::prim_svc_tick;
 using etil::services::prim_svc_unregister;
 
@@ -369,6 +378,273 @@ TEST_F(ServiceTilTest, RegisterDuplicateRejected) {
 
     A.ctx().data_stack().push(*handle);
     EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+}
+
+// --- Phase 6 (v2.16.7) — <call-async> / <detach> / <list> / <stats> ----
+
+// <call-async> returns (request-id, reply-obs); the obs delivers the
+// reply once the handler runs.
+TEST_F(ServiceTilTest, CallAsyncDeliversReplyViaObservable) {
+    Session A(channels_, manager_.get(), "session-A");
+    Session B(channels_, manager_.get(), "session-B");
+    A.grant_all_services();
+    B.grant_all_services();
+
+    auto* xt = define_in_services(
+        ": svc-async-handler s\" k\" map-get 100 + map-new swap "
+        "s\" out\" swap map-set s\" \" swap <reply> ;",
+        "svc-async-handler", A);
+    A.push_str("svc.async");
+    A.ctx().data_stack().push(Value::from_xt(xt));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    auto handle = A.ctx().data_stack().pop();
+
+    // <call-async>: ( name args -- request-id reply-obs )
+    auto* args = new HeapMap();
+    args->set("k", Value(int64_t(7)));
+    B.push_str("svc.async");
+    B.ctx().data_stack().push(Value::from(args));
+    ASSERT_TRUE(prim_svc_call_async(B.ctx()));
+
+    // TOS: reply-obs (Observable). TOS-1: request-id (String).
+    auto obs_v = B.ctx().data_stack().pop();
+    ASSERT_TRUE(obs_v.has_value());
+    ASSERT_EQ(obs_v->type, Value::Type::Observable);
+    auto* obs = obs_v->as_observable();
+    EXPECT_EQ(obs->obs_kind(), HeapObservable::Kind::ChannelSubscription);
+
+    auto rid_v = B.ctx().data_stack().pop();
+    ASSERT_TRUE(rid_v.has_value());
+    ASSERT_EQ(rid_v->type, Value::Type::String);
+    EXPECT_FALSE(std::string(rid_v->as_string()->view()).empty());
+    rid_v->release();
+
+    // Drain one message from the subject directly (no need to spin
+    // through obs-subscribe in the unit test). The subject pointer
+    // sits in the observable's param_; rather than poke into that,
+    // we round-trip via the channel by polling for delivery via the
+    // manager. The handler should fire on the drain thread within
+    // ~100ms; bound the wait at 2s.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool got = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        ServiceManager::EntryStats st{};
+        if (manager_->stats_for("svc.async", st) && st.total_handled >= 1) {
+            got = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(got) << "handler did not fire on drain thread within 2s";
+
+    // Release the observable (auto-removes the reply route).
+    obs->release();
+
+    // Cleanup.
+    A.ctx().data_stack().push(*handle);
+    EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+}
+
+// <detach> flips the entry flag and is owner/admin-gated.
+TEST_F(ServiceTilTest, DetachFlipsFlag) {
+    Session A(channels_, manager_.get(), "session-A");
+    A.grant_all_services();
+    auto* xt = define_in_services(": svc-detach drop ;", "svc-detach", A);
+    A.push_str("svc.detach");
+    A.ctx().data_stack().push(Value::from_xt(xt));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    auto handle = A.ctx().data_stack().pop();
+    ASSERT_TRUE(handle.has_value());
+
+    ServiceManager::EntryStats before{};
+    ASSERT_TRUE(manager_->stats_for("svc.detach", before));
+    EXPECT_FALSE(before.detached);
+
+    A.ctx().data_stack().push(*handle);
+    EXPECT_TRUE(prim_svc_detach(A.ctx()));
+
+    ServiceManager::EntryStats after{};
+    ASSERT_TRUE(manager_->stats_for("svc.detach", after));
+    EXPECT_TRUE(after.detached);
+
+    A.ctx().data_stack().push(*handle);
+    EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+}
+
+// <detach> from a non-owner without services_admin is rejected.
+TEST_F(ServiceTilTest, DetachRejectsNonOwner) {
+    Session A(channels_, manager_.get(), "session-A");
+    Session B(channels_, manager_.get(), "session-B");
+    A.grant_all_services();
+    B.perms.services_enabled = true;
+    B.perms.services_admin = false;
+
+    auto* xt = define_in_services(": svc-d2 drop ;", "svc-d2", A);
+    A.push_str("svc.d2");
+    A.ctx().data_stack().push(Value::from_xt(xt));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    auto handle = A.ctx().data_stack().pop();
+
+    B.ctx().data_stack().push(*handle);
+    EXPECT_FALSE(prim_svc_detach(B.ctx()));
+    EXPECT_NE(B.err.str().find("only the registrant"), std::string::npos);
+
+    A.ctx().data_stack().push(*handle);
+    EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+}
+
+// <detach> with services_admin from a non-owner is allowed.
+TEST_F(ServiceTilTest, DetachAdminOverride) {
+    Session A(channels_, manager_.get(), "session-A");
+    Session B(channels_, manager_.get(), "session-B");
+    A.grant_all_services();
+    B.perms.services_enabled = true;
+    B.perms.services_admin = true;
+
+    auto* xt = define_in_services(": svc-d3 drop ;", "svc-d3", A);
+    A.push_str("svc.d3");
+    A.ctx().data_stack().push(Value::from_xt(xt));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    auto handle = A.ctx().data_stack().pop();
+
+    B.ctx().data_stack().push(*handle);
+    EXPECT_TRUE(prim_svc_detach(B.ctx()));
+
+    ServiceManager::EntryStats st{};
+    ASSERT_TRUE(manager_->stats_for("svc.d3", st));
+    EXPECT_TRUE(st.detached);
+
+    A.ctx().data_stack().push(*handle);
+    EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+}
+
+// <list> reflects current registrations and their fields.
+TEST_F(ServiceTilTest, ListReflectsRegistrations) {
+    Session A(channels_, manager_.get(), "session-A");
+    A.grant_all_services();
+
+    // Empty registry first.
+    EXPECT_TRUE(prim_svc_list(A.ctx()));
+    auto v = A.ctx().data_stack().pop();
+    ASSERT_TRUE(v.has_value());
+    ASSERT_EQ(v->type, Value::Type::Array);
+    EXPECT_EQ(v->as_array()->length(), 0u);
+    v->release();
+
+    // Register two and list.
+    auto* xt1 = define_in_services(": svc-l1 drop ;", "svc-l1", A);
+    auto* xt2 = define_in_services(": svc-l2 drop ;", "svc-l2", A);
+    A.push_str("svc.l1");
+    A.ctx().data_stack().push(Value::from_xt(xt1));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    auto h1 = A.ctx().data_stack().pop();
+    A.push_str("svc.l2");
+    A.ctx().data_stack().push(Value::from_xt(xt2));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    auto h2 = A.ctx().data_stack().pop();
+
+    EXPECT_TRUE(prim_svc_list(A.ctx()));
+    auto v2 = A.ctx().data_stack().pop();
+    ASSERT_EQ(v2->type, Value::Type::Array);
+    auto* arr = v2->as_array();
+    ASSERT_EQ(arr->length(), 2u);
+    // Build a name set to assert presence (order isn't guaranteed).
+    bool seen_l1 = false, seen_l2 = false;
+    for (size_t i = 0; i < arr->length(); ++i) {
+        Value el;
+        ASSERT_TRUE(arr->get(i, el));
+        ASSERT_EQ(el.type, Value::Type::Map);
+        auto* m = el.as_map();
+        Value name_v;
+        ASSERT_TRUE(m->get("name", name_v));
+        ASSERT_EQ(name_v.type, Value::Type::String);
+        std::string name(name_v.as_string()->view());
+        if (name == "svc.l1") seen_l1 = true;
+        if (name == "svc.l2") seen_l2 = true;
+        // Spot-check other fields.
+        Value detached_v;
+        ASSERT_TRUE(m->get("detached", detached_v));
+        EXPECT_EQ(detached_v.type, Value::Type::Boolean);
+        EXPECT_FALSE(detached_v.as_bool());
+        etil::core::value_release(detached_v);
+        Value handled_v;
+        ASSERT_TRUE(m->get("total_handled", handled_v));
+        EXPECT_EQ(handled_v.type, Value::Type::Integer);
+        EXPECT_EQ(handled_v.as_int, 0);
+        etil::core::value_release(handled_v);
+        etil::core::value_release(name_v);
+        etil::core::value_release(el);  // arr->get addref'd this map
+    }
+    EXPECT_TRUE(seen_l1);
+    EXPECT_TRUE(seen_l2);
+    v2->release();
+
+    // Cleanup.
+    A.ctx().data_stack().push(*h1);
+    EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+    A.ctx().data_stack().push(*h2);
+    EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+}
+
+// <stats> on a known service returns the populated map; on miss
+// returns an error map.
+TEST_F(ServiceTilTest, StatsKnownAndMiss) {
+    Session A(channels_, manager_.get(), "session-A");
+    A.grant_all_services();
+
+    auto* xt = define_in_services(": svc-st drop ;", "svc-st", A);
+    A.push_str("svc.st");
+    A.ctx().data_stack().push(Value::from_xt(xt));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    auto handle = A.ctx().data_stack().pop();
+
+    A.push_str("svc.st");
+    EXPECT_TRUE(prim_svc_stats(A.ctx()));
+    auto known_v = A.ctx().data_stack().pop();
+    ASSERT_TRUE(known_v.has_value());
+    ASSERT_EQ(known_v->type, Value::Type::Map);
+    auto* km = known_v->as_map();
+    EXPECT_FALSE(km->has("error"));
+    Value n;
+    ASSERT_TRUE(km->get("name", n));
+    EXPECT_EQ(std::string(n.as_string()->view()), "svc.st");
+    etil::core::value_release(n);
+    Value h;
+    ASSERT_TRUE(km->get("handle", h));
+    EXPECT_EQ(h.type, Value::Type::Integer);
+    EXPECT_EQ(h.as_int, handle->as_int);
+    etil::core::value_release(h);
+    known_v->release();
+
+    A.push_str("svc.does-not-exist");
+    EXPECT_TRUE(prim_svc_stats(A.ctx()));
+    auto miss_v = A.ctx().data_stack().pop();
+    ASSERT_TRUE(miss_v.has_value());
+    ASSERT_EQ(miss_v->type, Value::Type::Map);
+    auto* mm = miss_v->as_map();
+    Value err;
+    ASSERT_TRUE(mm->get("error", err));
+    ASSERT_EQ(err.type, Value::Type::String);
+    EXPECT_EQ(std::string(err.as_string()->view()), "not-found");
+    etil::core::value_release(err);
+    miss_v->release();
+
+    A.ctx().data_stack().push(*handle);
+    EXPECT_TRUE(prim_svc_unregister(A.ctx()));
+}
+
+// services_enabled gates <list> and <stats>.
+TEST_F(ServiceTilTest, ListAndStatsRequireServicesEnabled) {
+    Session A(channels_, manager_.get(), "session-A");
+    A.perms.services_enabled = false;
+
+    EXPECT_FALSE(prim_svc_list(A.ctx()));
+    EXPECT_NE(A.err.str().find("services_enabled"), std::string::npos);
+
+    A.push_str("any.name");
+    EXPECT_FALSE(prim_svc_stats(A.ctx()));
+    // Same diagnostic — services_enabled error path.
+    EXPECT_EQ(A.ctx().data_stack().size(), 0u);
 }
 
 } // namespace

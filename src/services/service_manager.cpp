@@ -74,6 +74,7 @@ constexpr const char* kServiceSuffix   = ".req";
 
 constexpr const char* kAuditRegistered  = "etil.aaa.audit.service.registered";
 constexpr const char* kAuditUnregistered= "etil.aaa.audit.service.unregistered";
+constexpr const char* kAuditDetached    = "etil.aaa.audit.service.detached";
 constexpr const char* kAuditCalled      = "etil.aaa.audit.service.called";
 constexpr const char* kAuditFailed      = "etil.aaa.audit.service.failed";
 constexpr const char* kAuditMalformed   = "etil.aaa.audit.service.malformed-request";
@@ -225,12 +226,28 @@ bool ServiceManager::stats_for(const std::string& name, EntryStats& out) const {
     if (it == services_.end() || !it->second) return false;
     const auto& e = *it->second;
     out.handle = e.handle;
+    out.name = e.name;
     out.owner_session_id = e.owner_session_id;
     out.detached = e.detached;
     out.created_at_us = e.created_at_us;
     out.in_flight = e.in_flight.load(std::memory_order_relaxed);
     out.total_handled = e.total_handled.load(std::memory_order_relaxed);
     out.total_failed = e.total_failed.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool ServiceManager::set_detached(ServiceHandle handle) {
+    std::string name_for_audit;
+    {
+        std::lock_guard<std::mutex> lock(services_mu_);
+        auto it = handle_to_name_.find(handle);
+        if (it == handle_to_name_.end()) return false;
+        auto sit = services_.find(it->second);
+        if (sit == services_.end() || !sit->second) return false;
+        sit->second->detached = true;
+        name_for_audit = it->second;
+    }
+    audit(kAuditDetached, name_for_audit, "");
     return true;
 }
 

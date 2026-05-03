@@ -3843,6 +3843,10 @@ static const PrimEntry prim_table[] = {
     {"<unregister>", etil::services::prim_svc_unregister, 1, 0, {T::Integer},         {}},
     {"<call>",       etil::services::prim_svc_call,       2, 1, {T::String, T::Map},  {T::Map}},
     {"<reply>",      etil::services::prim_svc_reply,      2, 0, {T::String, T::Map},  {}},
+    {"<call-async>", etil::services::prim_svc_call_async, 2, 2, {T::String, T::Map},  {T::String, T::Observable}},
+    {"<detach>",     etil::services::prim_svc_detach,     1, 0, {T::Integer},         {}},
+    {"<list>",       etil::services::prim_svc_list,       0, 1, {},                   {T::Array}},
+    {"<stats>",      etil::services::prim_svc_stats,      1, 1, {T::String},          {T::Map}},
 #endif
     // Time
     {"time-us",    prim_time_us,     0, 1, {},          {T::Integer}},

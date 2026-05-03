@@ -983,12 +983,13 @@ TEST_F(PrimitivesTest, WordsNoDictionary) {
 TEST_F(PrimitivesTest, RegisterPrimitives) {
     Dictionary dict;
     register_primitives(dict);
-    // 397 baseline + 6 for the Service Manager TIL surface
-    // (<evaluate>, <'>, <register>, <unregister>, <call>, <reply> —
-    // Phases 3 + 5 of 20260502G, all gated on ETIL_SERVICES_ENABLED).
-    // When the option is OFF the count drops back to 397.
+    // 397 baseline + 10 for the Service Manager TIL surface
+    // (Phase 3: <evaluate>, <'>;
+    //  Phase 5: <register>, <unregister>, <call>, <reply>;
+    //  Phase 6: <call-async>, <detach>, <list>, <stats>).
+    // All gated on ETIL_SERVICES_ENABLED; OFF path stays at 397.
 #ifdef ETIL_SERVICES_ENABLED
-    EXPECT_EQ(dict.concept_count(), 403u);
+    EXPECT_EQ(dict.concept_count(), 407u);
 #else
     EXPECT_EQ(dict.concept_count(), 397u);
 #endif

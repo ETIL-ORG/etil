@@ -5,8 +5,10 @@
 
 #include "etil/core/dictionary.hpp"
 #include "etil/core/execution_context.hpp"
+#include "etil/core/heap_array.hpp"
 #include "etil/core/heap_map.hpp"
 #include "etil/core/heap_object.hpp"
+#include "etil/core/heap_observable.hpp"
 #include "etil/core/heap_string.hpp"
 #include "etil/core/interpreter.hpp"
 #include "etil/core/json_primitives.hpp"
@@ -353,6 +355,105 @@ bool prim_svc_unregister(etil::core::ExecutionContext& ctx) {
     return true;
 }
 
+namespace {
+
+// Shared call setup: pops + validates args/name, runs RBAC, installs
+// the per-call reply subscription, publishes the request. Consumes
+// args_map (releases it). Returns a populated CallSetup; `error_json`
+// is empty on success, otherwise carries the error map the caller
+// should push.
+struct CallSetup {
+    std::shared_ptr<etil::manifold::ChannelSubject> reply_subject;
+    std::string request_id;
+    std::string reply_channel;
+    nlohmann::json error_json;  // empty when accepted
+    bool ok() const { return error_json.empty(); }
+};
+
+CallSetup make_call_setup(etil::core::ExecutionContext& ctx,
+                          const char* word_name,
+                          const std::string& name,
+                          etil::core::HeapMap* args_map) {
+    CallSetup setup;
+
+    auto* svc = ctx.channels();
+    if (!svc) {
+        ctx.err() << "Error: " << word_name
+                  << ": no channel service available on this context\n";
+        args_map->release();
+        return setup;  // ok() == false because error_json empty BUT caller
+                       // distinguishes by reply_subject == nullptr too —
+                       // see callers.
+    }
+
+    setup.request_id = mint_request_id(ctx.session_id());
+    setup.reply_channel = "etil.service." + name + ".reply." + setup.request_id;
+    std::string req_channel = "etil.service." + name + ".req";
+
+    // Subscribe to reply BEFORE publishing the request — otherwise a
+    // very fast handler could publish-and-drop before the route is in.
+    setup.reply_subject = std::make_shared<etil::manifold::ChannelSubject>();
+    etil::manifold::RouteSpec reply_spec;
+    reply_spec.channel_pattern = setup.reply_channel;
+    reply_spec.sink = etil::manifold::make_subject_sink(setup.reply_subject);
+    reply_spec.delivery_mode = etil::manifold::DeliveryMode::Inline;
+    // Session-owned so Phase 2's RouteOwnership cleanup tears it down
+    // if the caller's session ends mid-call.
+    reply_spec.owner.kind = etil::manifold::RouteOwner::Session;
+    reply_spec.owner.session_id = ctx.session_id();
+    auto reply_handle = svc->add_route(std::move(reply_spec), nullptr);
+    if (!reply_handle.valid()) {
+        ctx.err() << "Error: " << word_name
+                  << ": failed to install reply subscription on '"
+                  << setup.reply_channel << "'\n";
+        args_map->release();
+        setup.reply_subject.reset();
+        return setup;
+    }
+    setup.reply_subject->set_cleanup(svc->weak_from_this(), reply_handle);
+
+    // Build + publish the request. Payload is JSON-serialized args.
+    nlohmann::json args_json = etil::core::heap_map_to_json(*args_map);
+    args_map->release();
+
+    etil::manifold::Message req_msg;
+    req_msg.channel = std::move(req_channel);
+    req_msg.payload = args_json.dump();
+    req_msg.payload_type = std::type_index(typeid(std::string));
+    req_msg.tags["service-request-id"]     = setup.request_id;
+    req_msg.tags["service-reply-channel"]  = setup.reply_channel;
+    req_msg.tags["service-caller-session"] = ctx.session_id();
+    // Propagate inbound call_chain (set by an outer <call> invocation)
+    // so the manager can detect a service-to-service cycle.
+    if (auto* outer = etil::services::ServiceManager::current_request()) {
+        std::string chain;
+        for (const auto& [n, s] : outer->call_chain) {
+            if (!chain.empty()) chain.push_back(';');
+            chain += n + "@" + s;
+        }
+        if (!chain.empty()) chain.push_back(';');
+        chain += outer->service_name + "@" + outer->caller_session_id;
+        req_msg.tags["service-call-chain"] = std::move(chain);
+    }
+
+    // principal=nullptr: the etil.service.** namespace is manager-
+    // owned; the TIL-side gate (services_enabled + services_call_grants)
+    // is the authority. See <call> docs.
+    auto outcome = svc->publish(std::move(req_msg), /*principal=*/nullptr);
+    if (!outcome.accepted) {
+        setup.error_json = {
+            {"error", "publish-rejected"},
+            {"service", name},
+            {"request-id", setup.request_id},
+        };
+        // reply_subject is left set (the route auto-removes when it
+        // drops); error_json being non-empty signals the caller.
+    }
+    return setup;
+}
+
+} // namespace
+
 // <call> ( name-str args-map -- result-map )
 // Synchronous round-trip via Manifold. Subscribes to a per-call reply
 // channel, publishes the request, drains one reply with the
@@ -379,81 +480,15 @@ bool prim_svc_call(etil::core::ExecutionContext& ctx) {
         return false;
     }
 
-    auto* svc = ctx.channels();
-    if (!svc) {
-        ctx.err() << "Error: <call>: no channel service available on this context\n";
-        args_map->release();
-        return false;
-    }
-
-    std::string request_id = mint_request_id(ctx.session_id());
-    std::string reply_channel = "etil.service." + name + ".reply." + request_id;
-    std::string req_channel   = "etil.service." + name + ".req";
-
-    // Subscribe to reply BEFORE publishing the request — otherwise a
-    // very fast handler could publish-and-drop before the route is in.
-    auto reply_subject = std::make_shared<etil::manifold::ChannelSubject>();
-    etil::manifold::RouteSpec reply_spec;
-    reply_spec.channel_pattern = reply_channel;
-    reply_spec.sink = etil::manifold::make_subject_sink(reply_subject);
-    reply_spec.delivery_mode = etil::manifold::DeliveryMode::Inline;
-    // Tag the reply route as Session-owned so Phase 2's RouteOwnership
-    // cleanup tears it down if the caller's session ends mid-call.
-    reply_spec.owner.kind = etil::manifold::RouteOwner::Session;
-    reply_spec.owner.session_id = ctx.session_id();
-    auto reply_handle = svc->add_route(std::move(reply_spec), nullptr);
-    if (!reply_handle.valid()) {
-        ctx.err() << "Error: <call>: failed to install reply subscription on '"
-                  << reply_channel << "'\n";
-        args_map->release();
-        return false;
-    }
-    reply_subject->set_cleanup(svc->weak_from_this(), reply_handle);
-
-    // Build + publish the request. Payload is JSON-serialized args.
-    nlohmann::json args_json = etil::core::heap_map_to_json(*args_map);
-    args_map->release();
-
-    etil::manifold::Message req_msg;
-    req_msg.channel = req_channel;
-    req_msg.payload = args_json.dump();
-    req_msg.payload_type = std::type_index(typeid(std::string));
-    req_msg.tags["service-request-id"]    = request_id;
-    req_msg.tags["service-reply-channel"] = reply_channel;
-    req_msg.tags["service-caller-session"]= ctx.session_id();
-    // Propagate inbound call_chain (set by an outer <call> invocation)
-    // so the manager can detect a service-to-service cycle. Read from
-    // the current request when this <call> is itself running inside a
-    // handler.
-    if (auto* outer = etil::services::ServiceManager::current_request()) {
-        std::string chain;
-        for (const auto& [n, s] : outer->call_chain) {
-            if (!chain.empty()) chain.push_back(';');
-            chain += n + "@" + s;
-        }
-        if (!chain.empty()) chain.push_back(';');
-        chain += outer->service_name + "@" + outer->caller_session_id;
-        req_msg.tags["service-call-chain"] = std::move(chain);
-    }
-
-    // Publish with principal=nullptr: the etil.service.** channel
-    // namespace is owned by the manager and access is gated TIL-side
-    // by services_enabled + services_call_grants (already enforced
-    // above). Bypassing channel RBAC here means the caller doesn't
-    // also need channels_enabled / a per-channel grant on every
-    // etil.service.<n>.req name.
-    auto outcome = svc->publish(std::move(req_msg), /*principal=*/nullptr);
-    if (!outcome.accepted) {
-        // Reply route auto-removes when reply_subject goes out of scope.
-        nlohmann::json err_obj = {
-            {"error", "publish-rejected"},
-            {"service", name},
-            {"request-id", request_id},
-        };
-        auto* err_map = etil::core::json_to_heap_map(err_obj);
+    auto setup = make_call_setup(ctx, "<call>", name, args_map);
+    if (!setup.reply_subject) return false;  // hard error already reported
+    if (!setup.ok()) {
+        auto* err_map = etil::core::json_to_heap_map(setup.error_json);
         ctx.data_stack().push(etil::core::Value::from(err_map));
         return true;
     }
+    auto& reply_subject = setup.reply_subject;
+    const auto& request_id = setup.request_id;
 
     // Drain one reply with the wall-clock deadline. The timeout knob
     // is process-global and was added in v2.15.4 specifically so that
@@ -585,6 +620,187 @@ bool prim_svc_reply(etil::core::ExecutionContext& ctx) {
         }
         return false;
     }
+    return true;
+}
+
+// --- Phase 6 prims: <call-async> / <detach> / <list> / <stats> -----------
+
+namespace {
+
+// Build a HeapMap snapshot of an EntryStats — shared by <list> and
+// <stats>. Caller owns the returned map (refcount=1).
+etil::core::HeapMap*
+entry_stats_to_map(const ServiceManager::EntryStats& s) {
+    auto* m = new etil::core::HeapMap();
+    m->set("handle",            etil::core::Value(static_cast<int64_t>(s.handle)));
+    m->set("name",              etil::core::Value::from(
+                                    etil::core::HeapString::create(s.name)));
+    m->set("owner_session_id",  etil::core::Value::from(
+                                    etil::core::HeapString::create(s.owner_session_id)));
+    m->set("detached",          etil::core::Value(s.detached));
+    m->set("created_at_us",     etil::core::Value(s.created_at_us));
+    m->set("in_flight",         etil::core::Value(static_cast<int64_t>(s.in_flight)));
+    m->set("total_handled",     etil::core::Value(static_cast<int64_t>(s.total_handled)));
+    m->set("total_failed",      etil::core::Value(static_cast<int64_t>(s.total_failed)));
+    return m;
+}
+
+} // namespace
+
+// <call-async> ( name-str args-map -- request-id-str reply-obs )
+// Non-blocking. Sets up the reply subscription + publishes the
+// request, then returns immediately with the request-id and a
+// HeapObservable wrapping the reply ChannelSubject. Caller drains
+// via the standard obs-* surface.
+//
+// On hard failure (no channel service, route install failed): pops
+// nothing extra, prints diagnostic, returns false.
+// On publish-rejected: pushes (request-id, false) — the false stands
+// in for "no observable; the publish was rejected". Callers should
+// dup-check the second return.
+bool prim_svc_call_async(etil::core::ExecutionContext& ctx) {
+    auto* args_map = etil::core::pop_map(ctx);
+    if (!args_map) {
+        ctx.err() << "Error: <call-async>: TOS must be a map (args)\n";
+        return false;
+    }
+    auto* hs = etil::core::pop_string(ctx);
+    if (!hs) {
+        ctx.err() << "Error: <call-async>: service name (string) must be below args-map\n";
+        ctx.data_stack().push(etil::core::Value::from(args_map));
+        return false;
+    }
+    std::string name(hs->view());
+    hs->release();
+
+    if (!require_services_call_grant(ctx, "<call-async>", name)) {
+        args_map->release();
+        return false;
+    }
+
+    auto setup = make_call_setup(ctx, "<call-async>", name, args_map);
+    if (!setup.reply_subject) return false;  // hard error already reported
+    if (!setup.ok()) {
+        // publish-rejected: surface request-id + false instead of an
+        // observable. The caller can compose this into their own error
+        // handling. Subject's destructor removes the route automatically
+        // when reply_subject's last shared_ptr drops.
+        ctx.data_stack().push(etil::core::Value::from(
+            etil::core::HeapString::create(setup.request_id)));
+        ctx.data_stack().push(etil::core::Value(false));
+        return true;
+    }
+
+    // Wrap the subject in a HeapObservable. The observable owns a
+    // shared_ptr to the subject; on destruction the underlying route
+    // auto-removes via the cleanup hook installed in make_call_setup.
+    auto* obs = etil::core::HeapObservable::channel_subscription(
+        setup.reply_subject);
+
+    ctx.data_stack().push(etil::core::Value::from(
+        etil::core::HeapString::create(setup.request_id)));
+    ctx.data_stack().push(etil::core::Value::from(obs));
+    return true;
+}
+
+// <detach> ( handle -- )
+bool prim_svc_detach(etil::core::ExecutionContext& ctx) {
+    auto opt = ctx.data_stack().pop();
+    if (!opt) return false;
+    if (opt->type != etil::core::Value::Type::Integer) {
+        ctx.err() << "Error: <detach>: handle must be an integer\n";
+        ctx.data_stack().push(*opt);
+        return false;
+    }
+    auto handle = static_cast<etil::services::ServiceHandle>(opt->as_int);
+
+    if (!require_services_enabled(ctx, "<detach>")) return false;
+
+    auto* mgr = require_manager(ctx, "<detach>");
+    if (!mgr) return false;
+
+    // Owner-or-services_admin enforcement (only when permissions
+    // attached). Mirrors <unregister>.
+    auto* perms = ctx.permissions();
+    if (perms && !perms->services_admin) {
+        std::string match_name;
+        for (const auto& n : mgr->service_names()) {
+            etil::services::ServiceManager::EntryStats st{};
+            if (mgr->stats_for(n, st) && st.handle == handle) {
+                match_name = n;
+                break;
+            }
+        }
+        if (match_name.empty()) {
+            ctx.err() << "Error: <detach>: handle " << handle << " not found\n";
+            return false;
+        }
+        etil::services::ServiceManager::EntryStats st{};
+        mgr->stats_for(match_name, st);
+        if (st.owner_session_id != ctx.session_id()) {
+            ctx.err() << "Error: <detach>: only the registrant ('"
+                      << st.owner_session_id
+                      << "') or a session with services_admin may detach '"
+                      << match_name << "'\n"
+                         "  Fix: have the registrant detach, or set\n"
+                         "       services_admin: true on this role.\n";
+            return false;
+        }
+    }
+
+    if (!mgr->set_detached(handle)) {
+        ctx.err() << "Error: <detach>: unknown handle " << handle << "\n";
+        return false;
+    }
+    return true;
+}
+
+// <list> ( -- array-of-maps )
+bool prim_svc_list(etil::core::ExecutionContext& ctx) {
+    if (!require_services_enabled(ctx, "<list>")) return false;
+    auto* mgr = require_manager(ctx, "<list>");
+    if (!mgr) return false;
+
+    auto* arr = new etil::core::HeapArray();
+    for (const auto& n : mgr->service_names()) {
+        etil::services::ServiceManager::EntryStats st{};
+        if (!mgr->stats_for(n, st)) continue;  // raced with unregister
+        arr->push_back(etil::core::Value::from(entry_stats_to_map(st)));
+    }
+    ctx.data_stack().push(etil::core::Value::from(arr));
+    return true;
+}
+
+// <stats> ( name-str -- map )
+// On miss returns an error map { "error": "not-found", "name": <name> }
+// for symmetry with <call>'s error encoding.
+bool prim_svc_stats(etil::core::ExecutionContext& ctx) {
+    auto* hs = etil::core::pop_string(ctx);
+    if (!hs) {
+        ctx.err() << "Error: <stats>: service name (string) required\n";
+        return false;
+    }
+    if (!require_services_enabled(ctx, "<stats>")) {
+        hs->release();
+        return false;
+    }
+    auto* mgr = require_manager(ctx, "<stats>");
+    if (!mgr) { hs->release(); return false; }
+
+    std::string name(hs->view());
+    hs->release();
+
+    etil::services::ServiceManager::EntryStats st{};
+    if (!mgr->stats_for(name, st)) {
+        nlohmann::json err = {
+            {"error", "not-found"},
+            {"name", name},
+        };
+        ctx.data_stack().push(etil::core::Value::from(
+            etil::core::json_to_heap_map(err)));
+        return true;
+    }
+    ctx.data_stack().push(etil::core::Value::from(entry_stats_to_map(st)));
     return true;
 }
 
