@@ -3838,7 +3838,7 @@ static const PrimEntry prim_table[] = {
     // <evaluate> compiles into the services-bundle dictionary;
     // <'> looks up xts there. Both gate on services_enabled.
     {"<evaluate>", etil::services::prim_svc_evaluate, 1, 0, {T::String}, {}},
-    {"<'>",        etil::services::prim_svc_tick,     1, 1, {T::String}, {T::Unknown}},
+    {"<'>",        etil::services::prim_svc_tick,     1, 2, {T::String}, {T::Xt, T::Boolean}, true},
 #endif
     // Time
     {"time-us",    prim_time_us,     0, 1, {},          {T::Integer}},

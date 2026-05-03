@@ -95,7 +95,8 @@ s| : my-add-handler  ( request-args -- result-args )
 <evaluate>
 
 # Get the xt of the just-defined word from the services-dict.
-s" my-add-handler" <'>
+# <'> uses conditional-return: ( -- xt true | false )
+s" my-add-handler" <'> 0= if abort" services-bundle missing my-add-handler" then
 
 # Register it as the handler for "math.add".
 s" math.add" swap <register>   # ( name xt -- handle )
@@ -123,7 +124,7 @@ s" sum" map-get .                    # prints 7
 
 ```
 <evaluate>     ( source-str -- )                        # compile source into services-dict
-<'>            ( word-name-str -- xt | 0 )              # look up xt in services-dict (services-side tick)
+<'>            ( word-name-str -- xt true | false )    # look up xt in services-dict (services-side tick)
 <register>     ( name xt -- handle )                    # register xt as handler for name
 <unregister>   ( handle -- )                            # remove handler
 <detach>       ( handle -- )                            # service outlives owner session
@@ -137,7 +138,7 @@ s" sum" map-get .                    # prints 7
 Notes:
 
 - **`<evaluate>` is THE bridge** from session-private TIL source to the services-dict. Source is interpreted against the manager's services-dict. Definitions land there. Anything the source LEAVES on the stack is left on the *caller session's* stack, so the source can end with `' some-word` to push an xt — but the cleaner pattern is to define then `<'>` separately.
-- **`<'>`** is parallel to the standard `'` (tick) but operates on the services-dict instead of the session's dict. The angle-bracket form keeps the semantic association ("`<'>` is `'` for the services namespace") while making the namespace explicit at every call site. Returns 0 (or pushes false; conditional-return convention TBD at implementation time) on miss.
+- **`<'>`** is parallel to the standard `'` (tick) but operates on the services-dict instead of the session's dict. The angle-bracket form keeps the semantic association ("`<'>` is `'` for the services namespace") while making the namespace explicit at every call site. Uses the conventional Boolean-flag-at-TOS conditional return (success: `xt true`; miss: `false`), mirroring `s'`.
 - **`<call>` cycle detection** — the manager maintains a per-call `call_chain` of `(service_name, caller_session_id)`; a handler that calls another service whose handler calls back into the first detects the cycle before enqueue.
 - **`<reply>`** uses a thread-local "current request_id" the manager sets before invoking the handler. The `request-id` argument is required for forward-compat (P2-style out-of-order replies in a future version) but v1 ignores it and always replies to the current in-flight request, logging a warning if the arg doesn't match.
 - **Naming rationale.** The angle brackets make Service Manager calls instantly recognizable in TIL source ("this word crosses sessions"), avoid the visual overhead of a long `service-` prefix, and `<'>` preserves the convention that lookup-an-xt is spelled with a tick. The angle-bracket characters `<` and `>` are valid in TIL word names (the tokenizer treats them as ordinary characters; existing precedent: comparison ops `<`, `>`, `<=`, `>=` already use them as standalone words).
@@ -275,7 +276,8 @@ The source is interpreted against `services_dict_` on the caller session's threa
 **Register:**
 
 ```forth
-s" my-handler" <'>   # ( -- xt )
+s" my-handler" <'>   # ( -- xt true | false )
+0= if abort" services-bundle missing my-handler" then
 s" math.add" swap <register>   # ( name xt -- handle )
 ```
 

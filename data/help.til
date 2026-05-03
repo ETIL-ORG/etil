@@ -706,10 +706,10 @@ s" <evaluate>" s" stack-effect" s" text" s" ( source-str -- )" meta! drop
 s" <evaluate>" s" category" s" text" s" services" meta! drop
 s" <evaluate>" s" prerequisites" s" text" s| Role: services_enabled must be true. Tainted strings additionally require evaluate_tainted. Compiles into the server-wide services-bundle whose dict is visible to every session via <'>.| meta! drop
 
-s" <'>" s" description" s" text" s" Look up word-name in the services-bundle dictionary. Push xt on success, integer 0 on miss." meta! drop
-s" <'>" s" stack-effect" s" text" s" ( word-name-str -- xt | 0 )" meta! drop
+s" <'>" s" description" s" text" s" Look up word-name in the services-bundle dictionary. Conditional-return: success pushes (xt, true); miss pushes (false)." meta! drop
+s" <'>" s" stack-effect" s" text" s" ( word-name-str -- xt true | false )" meta! drop
 s" <'>" s" category" s" text" s" services" meta! drop
-s" <'>" s" prerequisites" s" text" s| Role: services_enabled must be true. Pairs with <evaluate> for compile-then-locate; the returned xt can be passed to <register> (Phase 5) or executed directly via execute (subject to caller's permissions).| meta! drop
+s" <'>" s" prerequisites" s" text" s| Role: services_enabled must be true. Pairs with <evaluate> for compile-then-locate; on success the returned xt can be passed to <register> (Phase 5) or executed directly via execute (subject to caller's permissions).| meta! drop
 
 s" evolve-sub" s" description" s" text" s" MCE: mutate sub-concept but evaluate chain word for fitness" meta! drop
 s" evolve-sub" s" stack-effect" s" text" s" ( sub-str chain-str -- n )" meta! drop

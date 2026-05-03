@@ -109,9 +109,10 @@ If a phase exceeds expected LOC by >50%, split at sensible boundaries (Phase 4 m
     Definitions land there, not in the caller's session dict.
     Anything the source leaves on the stack is left on the CALLER's stack.
 
-<'> ( word-name-str -- xt | 0 )
+<'> ( word-name-str -- xt true | false )
     Look up word-name in the services-bundle's Dictionary.
-    Push xt on success, 0 on miss.
+    Conventional Boolean-flag-at-TOS conditional return: success
+    pushes (xt, true), miss pushes (false). Mirrors s'.
 ```
 
 **Permission:** `services_enabled` required for both words (per `502F` §9).
@@ -119,8 +120,8 @@ If a phase exceeds expected LOC by >50%, split at sensible boundaries (Phase 4 m
 **Test plan (`tests/unit/test_service_evaluate.cpp`):**
 
 - Compile a simple definition via `<evaluate>`: assert it lands in services-bundle's Dictionary, NOT in the caller's dict.
-- `<'>` returns the xt of a previously-defined word.
-- `<'>` returns 0 (or pushes false per conditional-return convention) for an undefined word.
+- `<'>` on a previously-defined word pushes (xt, true).
+- `<'>` on an undefined word pushes (false) — no xt.
 - `<evaluate>` followed by direct execution via `execute_xt` (C++ side) — confirm the xt is callable.
 
 **Change shape:** ~250 LOC + tests.

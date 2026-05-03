@@ -74,6 +74,7 @@ TEST_F(ServiceEvaluateTest, EvaluateLandsInServicesDict) {
 }
 
 // <'> finds a previously-defined word in the services-bundle.
+// Success path: (xt, true) on the stack — true on TOS.
 TEST_F(ServiceEvaluateTest, TickFindsPreviouslyDefinedWord) {
     push_string(": svc-square dup * ;");
     ASSERT_TRUE(prim_svc_evaluate(ctx()));
@@ -81,39 +82,50 @@ TEST_F(ServiceEvaluateTest, TickFindsPreviouslyDefinedWord) {
     push_string("svc-square");
     ASSERT_TRUE(prim_svc_tick(ctx()));
 
-    auto popped = ctx().data_stack().pop();
-    ASSERT_TRUE(popped.has_value());
-    EXPECT_EQ(popped->type, Value::Type::Xt);
-    EXPECT_NE(popped->as_ptr, nullptr);
+    auto flag = ctx().data_stack().pop();
+    ASSERT_TRUE(flag.has_value());
+    EXPECT_EQ(flag->type, Value::Type::Boolean);
+    EXPECT_TRUE(flag->as_bool());
+
+    auto xt = ctx().data_stack().pop();
+    ASSERT_TRUE(xt.has_value());
+    EXPECT_EQ(xt->type, Value::Type::Xt);
+    EXPECT_NE(xt->as_ptr, nullptr);
 
     // Release the addref from <'>.
-    popped->release();
+    xt->release();
 }
 
-// <'> on an undefined word pushes integer 0 (per the conditional-return
-// convention adapted for xt — a real xt is never 0, so the caller can
-// branch on `0= if ... then`).
-TEST_F(ServiceEvaluateTest, TickPushesZeroOnMiss) {
+// <'> on an undefined word pushes false (no xt). Conventional
+// Boolean-flag-at-TOS conditional return.
+TEST_F(ServiceEvaluateTest, TickPushesFalseOnMiss) {
+    const size_t baseline_depth = ctx().data_stack().size();
     push_string("nonexistent-service-word");
     ASSERT_TRUE(prim_svc_tick(ctx()));
 
-    auto popped = ctx().data_stack().pop();
-    ASSERT_TRUE(popped.has_value());
-    EXPECT_EQ(popped->type, Value::Type::Integer);
-    EXPECT_EQ(popped->as_int, 0);
+    auto flag = ctx().data_stack().pop();
+    ASSERT_TRUE(flag.has_value());
+    EXPECT_EQ(flag->type, Value::Type::Boolean);
+    EXPECT_FALSE(flag->as_bool());
+    // No xt left under the flag — depth is back to baseline.
+    EXPECT_EQ(ctx().data_stack().size(), baseline_depth);
 }
 
 // <'> can locate a built-in primitive that lives in every bundle's
-// dict (e.g., +). Confirms we're consulting the services-bundle dict
-// (which has the same primitives registered via bootstrap_interpreter).
+// dict (e.g., +). Confirms we're consulting the services-bundle dict.
 TEST_F(ServiceEvaluateTest, TickFindsBuiltinPrimitive) {
     push_string("+");
     ASSERT_TRUE(prim_svc_tick(ctx()));
 
-    auto popped = ctx().data_stack().pop();
-    ASSERT_TRUE(popped.has_value());
-    EXPECT_EQ(popped->type, Value::Type::Xt);
-    popped->release();
+    auto flag = ctx().data_stack().pop();
+    ASSERT_TRUE(flag.has_value());
+    EXPECT_EQ(flag->type, Value::Type::Boolean);
+    EXPECT_TRUE(flag->as_bool());
+
+    auto xt = ctx().data_stack().pop();
+    ASSERT_TRUE(xt.has_value());
+    EXPECT_EQ(xt->type, Value::Type::Xt);
+    xt->release();
 }
 
 // Without a ServiceManager attached, <evaluate> errors cleanly without

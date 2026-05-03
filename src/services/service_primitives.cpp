@@ -101,10 +101,10 @@ bool prim_svc_evaluate(etil::core::ExecutionContext& ctx) {
     return ok;
 }
 
-// <'> ( word-name-str -- xt | 0 )
-// Look up word-name in the services-bundle's Dictionary.
-// Push xt on success, integer 0 on miss (so the caller can branch on
-// `0 = if ... then` without a separate boolean flag).
+// <'> ( word-name-str -- xt true | false )
+// Look up word-name in the services-bundle's Dictionary. Conventional
+// Boolean-flag-at-TOS conditional return (matches s' at primitives.cpp).
+// On success: push xt then true. On miss: push false (no xt).
 bool prim_svc_tick(etil::core::ExecutionContext& ctx) {
     auto* hs = etil::core::pop_string(ctx);
     if (!hs) {
@@ -125,12 +125,13 @@ bool prim_svc_tick(etil::core::ExecutionContext& ctx) {
 
     auto result = mgr->dict().lookup(name);
     if (!result) {
-        ctx.data_stack().push(etil::core::Value(int64_t(0)));
+        ctx.data_stack().push(etil::core::Value(false));
         return true;
     }
     auto* impl = result->get();
     impl->add_ref();
     ctx.data_stack().push(etil::core::Value::from_xt(impl));
+    ctx.data_stack().push(etil::core::Value(true));
     return true;
 }
 
