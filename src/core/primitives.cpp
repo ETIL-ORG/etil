@@ -3837,8 +3837,12 @@ static const PrimEntry prim_table[] = {
     // Cross-session Service Manager — Phase 3 of 20260502G.
     // <evaluate> compiles into the services-bundle dictionary;
     // <'> looks up xts there. Both gate on services_enabled.
-    {"<evaluate>", etil::services::prim_svc_evaluate, 1, 0, {T::String}, {}},
-    {"<'>",        etil::services::prim_svc_tick,     1, 2, {T::String}, {T::Xt, T::Boolean}, true},
+    {"<evaluate>",   etil::services::prim_svc_evaluate,   1, 0, {T::String},          {}},
+    {"<'>",          etil::services::prim_svc_tick,       1, 2, {T::String},          {T::Xt, T::Boolean}, true},
+    {"<register>",   etil::services::prim_svc_register,   2, 1, {T::String, T::Xt},   {T::Integer}},
+    {"<unregister>", etil::services::prim_svc_unregister, 1, 0, {T::Integer},         {}},
+    {"<call>",       etil::services::prim_svc_call,       2, 1, {T::String, T::Map},  {T::Map}},
+    {"<reply>",      etil::services::prim_svc_reply,      2, 0, {T::String, T::Map},  {}},
 #endif
     // Time
     {"time-us",    prim_time_us,     0, 1, {},          {T::Integer}},

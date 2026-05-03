@@ -709,7 +709,27 @@ s" <evaluate>" s" prerequisites" s" text" s| Role: services_enabled must be true
 s" <'>" s" description" s" text" s" Look up word-name in the services-bundle dictionary. Conditional-return: success pushes (xt, true); miss pushes (false)." meta! drop
 s" <'>" s" stack-effect" s" text" s" ( word-name-str -- xt true | false )" meta! drop
 s" <'>" s" category" s" text" s" services" meta! drop
-s" <'>" s" prerequisites" s" text" s| Role: services_enabled must be true. Pairs with <evaluate> for compile-then-locate; on success the returned xt can be passed to <register> (Phase 5) or executed directly via execute (subject to caller's permissions).| meta! drop
+s" <'>" s" prerequisites" s" text" s| Role: services_enabled must be true. Pairs with <evaluate> for compile-then-locate; on success the returned xt can be passed to <register> or executed directly via execute (subject to caller's permissions).| meta! drop
+
+s" <register>" s" description" s" text" s" Register handler-xt as the cross-session implementation of `name`. Captures caller's session_id + permissions snapshot. Returns integer handle." meta! drop
+s" <register>" s" stack-effect" s" text" s" ( name-str xt -- handle )" meta! drop
+s" <register>" s" category" s" text" s" services" meta! drop
+s" <register>" s" prerequisites" s" text" s| Role: services_enabled AND services_register. xt must come from the services-bundle dict (use <evaluate> + <'>) so the handler is visible to the manager's drain thread.| meta! drop
+
+s" <unregister>" s" description" s" text" s" Remove a registration by handle. The caller must be the original registrant (matching session_id) or carry services_admin." meta! drop
+s" <unregister>" s" stack-effect" s" text" s" ( handle -- )" meta! drop
+s" <unregister>" s" category" s" text" s" services" meta! drop
+s" <unregister>" s" prerequisites" s" text" s| Role: services_enabled. Routes installed by the handler under RouteOwner::Service are torn down via the Phase 2 cleanup cascade as part of unregister.| meta! drop
+
+s" <call>" s" description" s" text" s" Synchronous cross-session service call. Subscribes to a per-call reply channel, publishes the request, drains one reply, returns the result map. On timeout or error the result map carries an `error` key." meta! drop
+s" <call>" s" stack-effect" s" text" s" ( name-str args-map -- result-map )" meta! drop
+s" <call>" s" category" s" text" s" services" meta! drop
+s" <call>" s" prerequisites" s" text" s| Role: services_enabled AND a services_call_grants entry whose pattern matches `name`. The reply drain honors pipeline-wait-timeout! (process-global). The args/result maps are JSON-serialized for transport.| meta! drop
+
+s" <reply>" s" description" s" text" s" Called from inside a service handler. Publishes the result map onto the current request's reply channel (looked up via thread-local). v1 ignores request-id but warns if non-empty and doesn't match." meta! drop
+s" <reply>" s" stack-effect" s" text" s" ( request-id-str result-map -- )" meta! drop
+s" <reply>" s" category" s" text" s" services" meta! drop
+s" <reply>" s" prerequisites" s" text" s| Role: services_enabled. Only valid inside a handler invoked via <call>; outside a handler it errors. Pass the empty string for request-id in v1 (forward-compat slot for out-of-order replies).| meta! drop
 
 s" evolve-sub" s" description" s" text" s" MCE: mutate sub-concept but evaluate chain word for fitness" meta! drop
 s" evolve-sub" s" stack-effect" s" text" s" ( sub-str chain-str -- n )" meta! drop

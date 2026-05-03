@@ -1,0 +1,50 @@
+# Copyright (c) 2026 Mark Deazley. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# test_service_basic.til — End-to-end exercise of the Phase 5 service
+# surface: <evaluate>, <'>, <register>, <call>, <reply>, <unregister>.
+#
+# The handler is defined into the services-bundle, registered as
+# `svc.echo`, then called with an args map containing key "n". The
+# handler builds a result map { "n+1": n+1 } and replies. The .sh
+# harness asserts that:
+#   - the result map's "n+1" value is 43 (because we send 42)
+#   - the test ends with the DONE marker
+#
+# Single-session round-trip is enough to validate the full
+# <register>/<call>/<reply> chain — the manager's drain thread runs
+# the handler against the services-bundle's interpreter regardless of
+# which "session" issued the call.
+
+include tests/til/harness.til
+
+# Bound the call's reply wait so a regression doesn't hang CI.
+2.0 pipeline-wait-timeout!
+
+# Define the handler in the services-bundle. The handler reads "n",
+# computes n+1, builds a result map under key "n+1", and <reply>s
+# (passing an empty request-id; v1 uses the thread-local current
+# request). Single-line source — the s| literal does not span
+# multiple lines.
+s| : svc-echo-handler s" n" map-get 1 + map-new swap s" n+1" swap map-set s" " swap <reply> ; | <evaluate>
+
+# Look up the xt and register it as svc.echo. <'> uses the
+# Boolean-flag-at-TOS conditional return; on failure we drop the
+# false flag and abort.
+s" svc-echo-handler" <'>  drop  # consume the (true) flag — handler must exist
+s" svc.echo" swap <register>
+." HANDLE " . cr
+
+# Build args map { "n": 42 } and call the service.
+map-new s" n" 42 map-set
+s" svc.echo" swap <call>
+
+# Result map should have "n+1" = 43. dup so we can both inspect and
+# free.
+dup s" n+1" map-get
+." RESULT " . cr
+drop                    # release the result-map ref taken by dup-then-pop
+
+# Restore default deadline.
+30.0 pipeline-wait-timeout!
+." DONE" cr

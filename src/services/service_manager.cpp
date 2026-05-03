@@ -5,8 +5,11 @@
 
 #include "etil/core/dictionary.hpp"
 #include "etil/core/execution_context.hpp"
+#include "etil/core/heap_map.hpp"
+#include "etil/core/heap_object.hpp"
 #include "etil/core/interpreter.hpp"
 #include "etil/core/interpreter_bootstrap.hpp"
+#include "etil/core/json_primitives.hpp"
 #include "etil/core/logging.hpp"
 #include "etil/core/value_helpers.hpp"
 #include "etil/core/word_impl.hpp"
@@ -16,6 +19,7 @@
 #include "etil/manifold/subject.hpp"
 
 #include <chrono>
+#include <nlohmann/json.hpp>
 #include <ostream>
 #include <streambuf>
 #include <typeindex>
@@ -87,15 +91,27 @@ const ServiceRequest* ServiceManager::current_request() {
     return tl_current_request;
 }
 
-ServiceManager::ServiceManager(etil::manifold::ChannelService* channels)
+ServiceManager::ServiceManager(etil::manifold::ChannelService* channels,
+                               std::ostream* out, std::ostream* err)
     : channels_(channels)
-    , out_sink_(make_null_stream())
-    , err_sink_(make_null_stream()) {
+    , out_sink_(out ? nullptr : make_null_stream())
+    , err_sink_(err ? nullptr : make_null_stream()) {
+    std::ostream& bundle_out = out ? *out : *out_sink_;
+    std::ostream& bundle_err = err ? *err : *err_sink_;
     bundle_ = etil::core::bootstrap_interpreter(
         etil::core::BootstrapMode::Mcp,
-        *out_sink_,
-        *err_sink_,
+        bundle_out,
+        bundle_err,
         /*startup_files=*/{});
+
+    // Wire the bundle's ctx so handler-side TIL primitives (<reply>,
+    // <call>, channel-publish, etc.) can reach Manifold and the
+    // service manager itself. invoke_handler swaps in the
+    // registrant's session_id + permissions per call; channels and
+    // services pointers stay set across the manager's lifetime.
+    auto& bundle_ctx = bundle_->interp->context();
+    if (channels_) bundle_ctx.set_channels(channels_);
+    bundle_ctx.set_services(this);
 
     if (channels_) {
         start_drain_thread();
@@ -143,9 +159,15 @@ ServiceHandle ServiceManager::register_handler(
     entry->owner_session_id = std::move(owner_session_id);
     entry->handler_xt = xt;
     entry->created_at_us = now_us();
-    if (owner_perms) entry->owner_permissions = *owner_perms;
-    // else: leave default-constructed (restrictive — services_enabled=false
-    // by default); callers in standalone-test mode pass a permissive copy.
+    if (owner_perms) {
+        entry->owner_permissions = *owner_perms;
+        entry->owner_standalone = false;
+    } else {
+        // Registrant was running standalone (nullptr permissions =
+        // all-allowed). Mark the entry so the handler runs the same
+        // way; do NOT default-construct a restrictive snapshot.
+        entry->owner_standalone = true;
+    }
 
     ServiceHandle handle = entry->handle;
     std::string name_for_audit = name;
@@ -380,9 +402,56 @@ bool ServiceManager::invoke_handler(const ServiceEntry& entry,
         }
     } state_guard(&ctx);
 
-    ctx.set_permissions(&entry.owner_permissions);
+    // Standalone registrant → handler runs in standalone mode
+    // (nullptr permissions, all-allowed). Otherwise install the
+    // captured snapshot.
+    ctx.set_permissions(entry.owner_standalone ? nullptr
+                                               : &entry.owner_permissions);
     ctx.set_session_id(entry.owner_session_id);
     CurrentRequestGuard req_guard(&req);
+
+    // Decode the request payload (JSON string) into a HeapMap and push
+    // it onto the bundle's data stack. Handlers have stack effect
+    // ( args-map -- ); they consume the map and ultimately publish a
+    // result via <reply>. Phase 4 does not push a request-id; <reply>
+    // pulls it from the thread-local current_request().
+    etil::core::HeapMap* args = nullptr;
+    if (const auto* str = std::any_cast<std::string>(&req.msg.payload)) {
+        try {
+            auto j = nlohmann::json::parse(*str);
+            if (j.is_object()) {
+                args = etil::core::json_to_heap_map(j);
+            }
+        } catch (const nlohmann::json::parse_error&) {
+            // Fall through to empty-map fallback below — handler still
+            // gets a well-formed args slot so the conventional
+            // ( args-map -- ) effect holds.
+        }
+    }
+    if (!args) args = new etil::core::HeapMap();
+    ctx.data_stack().push(etil::core::Value::from(args));
+
+    // RAII drain: whatever execute_xt does (return or throw), the
+    // bundle's stack is emptied before we leave so successive calls
+    // don't see leftovers (and ASan doesn't flag the args we just
+    // pushed). A clean handler ends in <reply> which consumes both
+    // its inputs; a sloppy one we forgive but log.
+    struct StackDrainGuard {
+        etil::core::ExecutionContext* ctx;
+        const std::string* svc_name;
+        ~StackDrainGuard() {
+            auto& stk = ctx->data_stack();
+            if (stk.size() == 0) return;
+            if (log()) {
+                log()->warn("ServiceManager: handler '{}' left {} item(s) on "
+                            "the bundle stack; draining to keep state clean",
+                            *svc_name, stk.size());
+            }
+            while (auto v = stk.pop()) {
+                etil::core::value_release(*v);
+            }
+        }
+    } drain_guard{&ctx, &entry.name};
 
     return etil::core::execute_xt(entry.handler_xt, ctx);
 }

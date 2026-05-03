@@ -61,7 +61,15 @@ struct ServiceEntry {
     ServiceHandle handle = 0;
     std::string name;
     std::string owner_session_id;
+    /// Snapshot of registrant's permissions captured at register time.
+    /// When `owner_standalone == true` the snapshot is meaningless and
+    /// the manager installs nullptr (standalone mode) into the handler
+    /// ctx; otherwise it installs &owner_permissions. This preserves
+    /// the convention that nullptr-perms means "all allowed", and
+    /// default-constructed RolePermissions (which is restrictive)
+    /// never accidentally substitutes for it.
     etil::mcp::RolePermissions owner_permissions;
+    bool owner_standalone = false;
     etil::core::WordImpl* handler_xt = nullptr;  // add_ref'd
     bool detached = false;
     int64_t created_at_us = 0;
@@ -106,7 +114,14 @@ public:
     /// null (unit tests that don't need dispatch), the bundle is still
     /// created but no thread is spawned and dispatch_request_for_test
     /// is the only entry point.
-    explicit ServiceManager(etil::manifold::ChannelService* channels);
+    ///
+    /// out/err: optional sinks for the services-bundle's
+    /// stdout/stderr. Default to /dev/null so production server
+    /// startup is silent. Tests can pass an ostringstream to inspect
+    /// handler diagnostics.
+    explicit ServiceManager(etil::manifold::ChannelService* channels,
+                            std::ostream* out = nullptr,
+                            std::ostream* err = nullptr);
 
     ~ServiceManager();
 

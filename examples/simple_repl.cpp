@@ -5,6 +5,10 @@
 #include "etil/core/interpreter_bootstrap.hpp"
 #include "etil/core/primitives.hpp"
 #include "etil/core/version.hpp"
+#include "etil/manifold/service.hpp"
+#ifdef ETIL_SERVICES_ENABLED
+#include "etil/services/service_manager.hpp"
+#endif
 
 #include <replxx.hxx>
 
@@ -405,6 +409,22 @@ int main(int argc, char* argv[]) {
 
     // Convenience reference (bundle owns the objects)
     auto& interp = *bundle->interp;
+
+    // REPL gets a private ChannelService + ServiceManager so users can
+    // exercise channel-* / service-* TIL surface interactively. Both
+    // are wired onto the REPL's ctx; the manager spawns its own drain
+    // thread for service requests. Standalone-mode permissions
+    // (nullptr) means the REPL bypasses all RBAC. Bundle out/err are
+    // routed through the REPL's interp_err so <evaluate> compile
+    // diagnostics surface to the user.
+    auto repl_channels = etil::manifold::make_default_channel_service();
+    interp.context().set_channels(repl_channels.get());
+    interp.context().set_session_id("repl");
+#ifdef ETIL_SERVICES_ENABLED
+    auto repl_services = std::make_unique<etil::services::ServiceManager>(
+        repl_channels.get(), &interp_out, &interp_err);
+    interp.context().set_services(repl_services.get());
+#endif
 
     // Flush any startup output
     flush_output(interp_out, std::cout, "", "");
