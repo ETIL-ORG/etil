@@ -376,7 +376,7 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
 
     bool ok = false;
     try {
-        std::lock_guard<std::mutex> blk(bundle_mu_);
+        std::lock_guard<std::recursive_mutex> blk(bundle_mu_);
         ok = invoke_handler(*entry_ptr, req);
     } catch (const std::exception& e) {
         if (log()) log()->error("ServiceManager: handler '{}' threw: {}",
@@ -473,7 +473,7 @@ bool ServiceManager::invoke_handler(const ServiceEntry& entry,
     return etil::core::execute_xt(entry.handler_xt, ctx);
 }
 
-bool ServiceManager::dispatch_request_for_test(etil::manifold::Message msg) {
+bool ServiceManager::dispatch_inline(etil::manifold::Message msg) {
     return dispatch_one(decode_request(std::move(msg)));
 }
 

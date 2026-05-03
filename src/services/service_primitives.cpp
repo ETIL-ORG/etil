@@ -110,7 +110,7 @@ bool prim_svc_evaluate(etil::core::ExecutionContext& ctx) {
     // relative to <call>.
     bool ok;
     {
-        std::lock_guard<std::mutex> blk(mgr->bundle_mutex());
+        std::lock_guard<std::recursive_mutex> blk(mgr->bundle_mutex());
         ok = mgr->interp().evaluate_string(code);
     }
 
@@ -370,27 +370,37 @@ struct CallSetup {
     bool ok() const { return error_json.empty(); }
 };
 
+/// dispatch_mode: how the request reaches the handler.
+///   Inline — sync `<call>`: dispatch on the caller's thread via
+///            ServiceManager::dispatch_inline. Reply lands in
+///            reply_subject before this function returns. Avoids the
+///            cv handoff to the drain thread (Phase 7 fast path).
+///   ViaWildcard — async `<call-async>`: publish the request onto
+///            etil.service.<n>.req so the manager's drain thread
+///            picks it up and runs the handler off-thread.
+enum class DispatchMode { Inline, ViaWildcard };
+
 CallSetup make_call_setup(etil::core::ExecutionContext& ctx,
                           const char* word_name,
                           const std::string& name,
-                          etil::core::HeapMap* args_map) {
+                          etil::core::HeapMap* args_map,
+                          DispatchMode mode) {
     CallSetup setup;
 
     auto* svc = ctx.channels();
-    if (!svc) {
+    auto* mgr = ctx.services();
+    if (!svc || !mgr) {
         ctx.err() << "Error: " << word_name
-                  << ": no channel service available on this context\n";
+                  << ": no channel service or service manager attached\n";
         args_map->release();
-        return setup;  // ok() == false because error_json empty BUT caller
-                       // distinguishes by reply_subject == nullptr too —
-                       // see callers.
+        return setup;
     }
 
     setup.request_id = mint_request_id(ctx.session_id());
     setup.reply_channel = "etil.service." + name + ".reply." + setup.request_id;
     std::string req_channel = "etil.service." + name + ".req";
 
-    // Subscribe to reply BEFORE publishing the request — otherwise a
+    // Subscribe to reply BEFORE dispatching the request — otherwise a
     // very fast handler could publish-and-drop before the route is in.
     setup.reply_subject = std::make_shared<etil::manifold::ChannelSubject>();
     etil::manifold::RouteSpec reply_spec;
@@ -412,7 +422,7 @@ CallSetup make_call_setup(etil::core::ExecutionContext& ctx,
     }
     setup.reply_subject->set_cleanup(svc->weak_from_this(), reply_handle);
 
-    // Build + publish the request. Payload is JSON-serialized args.
+    // Build the request message. Payload is JSON-serialized args.
     nlohmann::json args_json = etil::core::heap_map_to_json(*args_map);
     args_map->release();
 
@@ -423,8 +433,6 @@ CallSetup make_call_setup(etil::core::ExecutionContext& ctx,
     req_msg.tags["service-request-id"]     = setup.request_id;
     req_msg.tags["service-reply-channel"]  = setup.reply_channel;
     req_msg.tags["service-caller-session"] = ctx.session_id();
-    // Propagate inbound call_chain (set by an outer <call> invocation)
-    // so the manager can detect a service-to-service cycle.
     if (auto* outer = etil::services::ServiceManager::current_request()) {
         std::string chain;
         for (const auto& [n, s] : outer->call_chain) {
@@ -436,9 +444,28 @@ CallSetup make_call_setup(etil::core::ExecutionContext& ctx,
         req_msg.tags["service-call-chain"] = std::move(chain);
     }
 
-    // principal=nullptr: the etil.service.** namespace is manager-
-    // owned; the TIL-side gate (services_enabled + services_call_grants)
-    // is the authority. See <call> docs.
+    if (mode == DispatchMode::Inline) {
+        // Run the handler on this thread. dispatch_inline takes
+        // bundle_mu_ recursively, runs invoke_handler, returns once
+        // the handler (and its <reply>) has completed. The reply
+        // publish lands in reply_subject before we return.
+        bool ok = mgr->dispatch_inline(std::move(req_msg));
+        if (!ok) {
+            // Could be: unknown handler, cycle, handler returned false,
+            // handler exception. Surface as error map; reply_subject
+            // may be empty (no reply was published).
+            setup.error_json = {
+                {"error", "handler-failed"},
+                {"service", name},
+                {"request-id", setup.request_id},
+            };
+        }
+        return setup;
+    }
+
+    // ViaWildcard: publish the request and let the drain thread
+    // dispatch it asynchronously. principal=nullptr — manager-owned
+    // namespace, gated TIL-side.
     auto outcome = svc->publish(std::move(req_msg), /*principal=*/nullptr);
     if (!outcome.accepted) {
         setup.error_json = {
@@ -446,8 +473,6 @@ CallSetup make_call_setup(etil::core::ExecutionContext& ctx,
             {"service", name},
             {"request-id", setup.request_id},
         };
-        // reply_subject is left set (the route auto-removes when it
-        // drops); error_json being non-empty signals the caller.
     }
     return setup;
 }
@@ -480,7 +505,8 @@ bool prim_svc_call(etil::core::ExecutionContext& ctx) {
         return false;
     }
 
-    auto setup = make_call_setup(ctx, "<call>", name, args_map);
+    auto setup = make_call_setup(ctx, "<call>", name, args_map,
+                                 DispatchMode::Inline);
     if (!setup.reply_subject) return false;  // hard error already reported
     if (!setup.ok()) {
         auto* err_map = etil::core::json_to_heap_map(setup.error_json);
@@ -490,16 +516,25 @@ bool prim_svc_call(etil::core::ExecutionContext& ctx) {
     auto& reply_subject = setup.reply_subject;
     const auto& request_id = setup.request_id;
 
-    // Drain one reply with the wall-clock deadline. The timeout knob
-    // is process-global and was added in v2.15.4 specifically so that
-    // synchronous Manifold round-trips are bounded.
+    // Drain one reply. With Phase 7's inline-dispatch path the
+    // handler ran synchronously on this thread, so the reply
+    // publish has already pushed onto reply_subject by the time we
+    // get here — pop_wait(0) returns immediately. A non-trivial wait
+    // window is still honored as a safety net for handlers that
+    // hand off to another thread internally (rare, but legal).
     auto deadline = etil::core::compute_pipeline_deadline();
     bool got = false;
     etil::manifold::Message reply;
-    while (true) {
-        if (std::chrono::steady_clock::now() >= deadline) break;
-        if (reply_subject->pop_wait(reply, /*wait_ms=*/50)) { got = true; break; }
-        if (reply_subject->is_closed()) break;
+    // First try a no-wait poll: covers the common inline-dispatch case
+    // where the reply is already queued.
+    if (reply_subject->pop_wait(reply, /*wait_ms=*/0)) {
+        got = true;
+    } else {
+        while (true) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            if (reply_subject->pop_wait(reply, /*wait_ms=*/50)) { got = true; break; }
+            if (reply_subject->is_closed()) break;
+        }
     }
 
     nlohmann::json result_json;
@@ -678,7 +713,8 @@ bool prim_svc_call_async(etil::core::ExecutionContext& ctx) {
         return false;
     }
 
-    auto setup = make_call_setup(ctx, "<call-async>", name, args_map);
+    auto setup = make_call_setup(ctx, "<call-async>", name, args_map,
+                                 DispatchMode::ViaWildcard);
     if (!setup.reply_subject) return false;  // hard error already reported
     if (!setup.ok()) {
         // publish-rejected: surface request-id + false instead of an

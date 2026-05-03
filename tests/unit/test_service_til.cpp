@@ -201,9 +201,11 @@ TEST_F(ServiceTilTest, RoundTripBetweenTwoSessions) {
     etil::core::set_pipeline_wait_timeout_seconds(30.0);
 }
 
-// <call> on an unknown service times out → result map carries
-// {"error": "timeout", ...}.
-TEST_F(ServiceTilTest, CallWithoutHandlerReturnsTimeout) {
+// <call> on an unknown service returns immediately with an error
+// map. With Phase 7's inline-dispatch fast path the failure mode is
+// "handler-failed" (dispatch_inline saw no entry) rather than the
+// "timeout" the async/queued path would have produced.
+TEST_F(ServiceTilTest, CallWithoutHandlerReturnsError) {
     Session A(channels_, manager_.get(), "session-A");
     A.grant_all_services();
 
@@ -211,24 +213,23 @@ TEST_F(ServiceTilTest, CallWithoutHandlerReturnsTimeout) {
     A.push_str("svc.nonexistent");
     A.ctx().data_stack().push(Value::from(args));
 
-    etil::core::set_pipeline_wait_timeout_seconds(0.3);  // 300ms cap
     auto t0 = std::chrono::steady_clock::now();
     ASSERT_TRUE(prim_svc_call(A.ctx()));
     auto elapsed = std::chrono::steady_clock::now() - t0;
 
-    // Should be well under the 30s default — the deadline is what
-    // bounded us, not the absence of a handler.
-    EXPECT_LT(elapsed, std::chrono::seconds(2));
+    // Inline dispatch returns immediately on miss — no waiting on
+    // the deadline. Bound generously so a slow CI machine doesn't
+    // flake.
+    EXPECT_LT(elapsed, std::chrono::seconds(1));
 
     auto* result = A.pop_map();
     ASSERT_NE(result, nullptr);
     Value err;
     ASSERT_TRUE(result->get("error", err));
     ASSERT_EQ(err.type, Value::Type::String);
-    EXPECT_EQ(std::string(err.as_string()->view()), "timeout");
+    EXPECT_EQ(std::string(err.as_string()->view()), "handler-failed");
     etil::core::value_release(err);
     result->release();
-    etil::core::set_pipeline_wait_timeout_seconds(30.0);
 }
 
 // services_enabled=false denies <register>.

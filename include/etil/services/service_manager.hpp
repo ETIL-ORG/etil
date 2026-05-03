@@ -142,11 +142,13 @@ public:
     /// route through this. May be null in tests.
     etil::manifold::ChannelService* channels() const { return channels_; }
 
-    /// Mutex serializing all access to the services-bundle's
+    /// Recursive mutex serializing all access to the services-bundle's
     /// Interpreter / ExecutionContext. <evaluate> on the caller's
     /// thread acquires it for the compile; the drain thread acquires
-    /// it during invoke_handler. Brief contention.
-    std::mutex& bundle_mutex() { return bundle_mu_; }
+    /// it during invoke_handler. Recursive so the inline-dispatch
+    /// fast path (Phase 7) plus a handler that itself does a nested
+    /// `<call>` can re-enter without deadlock.
+    std::recursive_mutex& bundle_mutex() { return bundle_mu_; }
 
     /// Register a C++/TIL handler xt under `name`. Captures
     /// `owner_session_id` and a *copy* of `owner_perms` (nullptr is
@@ -191,13 +193,22 @@ public:
     bool set_detached(ServiceHandle handle);
 
     /// Synchronous dispatch entry point — bypasses the wildcard
-    /// queue. Used by C++ unit tests so the thread of execution is
-    /// the test thread (deterministic). Production traffic always
-    /// flows through the drain thread via the wildcard subscription.
+    /// queue. Used by:
+    ///   - the sync `<call>` TIL prim (Phase 7 inline-dispatch fast
+    ///     path: caller's thread invokes the handler directly,
+    ///     skipping the cv handoff to the drain thread)
+    ///   - C++ unit tests (deterministic, single-threaded)
     /// Returns true if the handler was invoked successfully (handler
     /// returned true). Audit publishes still fire when channels are
-    /// attached.
-    bool dispatch_request_for_test(etil::manifold::Message msg);
+    /// attached. The bundle_mutex() is acquired recursively so
+    /// nested inline calls (handler-calls-handler) don't deadlock.
+    bool dispatch_inline(etil::manifold::Message msg);
+
+    /// Backward-compat alias — earlier phases used the _for_test
+    /// name. Kept so existing test fixtures don't have to update.
+    bool dispatch_request_for_test(etil::manifold::Message msg) {
+        return dispatch_inline(std::move(msg));
+    }
 
     /// Per-handler context the drain thread sets immediately before
     /// execute_xt and clears after — handler-side TIL primitives
@@ -260,7 +271,7 @@ private:
         handle_to_name_;  // guarded by services_mu_
     std::atomic<ServiceHandle> next_handle_{1};
 
-    std::mutex bundle_mu_;
+    std::recursive_mutex bundle_mu_;
 };
 
 } // namespace etil::services
