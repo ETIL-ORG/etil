@@ -86,7 +86,16 @@ bool prim_svc_evaluate(etil::core::ExecutionContext& ctx) {
     // land in the shared services-dictionary; anything left on the
     // stack is left on the bundle's stack (Phase 3 limitation — Phase 4
     // will introduce a stack bridge if needed).
-    bool ok = mgr->interp().evaluate_string(code);
+    //
+    // bundle_mutex serializes this compile with the drain thread's
+    // handler invocation (Phase 4) so the single Interpreter is never
+    // touched concurrently. Brief contention; <evaluate> is rare
+    // relative to <call>.
+    bool ok;
+    {
+        std::lock_guard<std::mutex> blk(mgr->bundle_mutex());
+        ok = mgr->interp().evaluate_string(code);
+    }
 
     ctx.exit_call();
     return ok;
