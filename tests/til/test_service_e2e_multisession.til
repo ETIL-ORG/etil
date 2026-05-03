@@ -1,0 +1,78 @@
+# Copyright (c) 2026 Mark Deazley. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# test_service_e2e_multisession.til — Phase 8 fixture exercising the
+# Service Manager surface end-to-end via the REPL. The standalone REPL
+# is a single Session, so the *cross-session* attribution itself is
+# verified by tests/unit/test_service_til.cpp (RoundTripBetweenTwoSessions
+# and friends, which build two distinct Session objects sharing one
+# manager). This .til covers the surface from a real interpreter and
+# confirms the lifecycle hooks (<call>, <list>, <stats>, <detach>,
+# <unregister>) all line up.
+
+include tests/til/harness.til
+
+2.0 pipeline-wait-timeout!
+
+# --- Define + register two services ----------------------------------------
+
+# math.add: ( {a, b} -- {sum} )
+# Stack trace inside the handler (each step):
+#   ( args )
+#   dup s" a" map-get    -> ( args 17 )
+#   swap s" b" map-get   -> ( 17 25 )
+#   +                    -> ( 42 )
+#   map-new swap         -> ( result-map 42 )
+#   s" sum" swap         -> ( result-map "sum" 42 )
+#   map-set              -> ( result-map )
+#   s" " swap <reply>    -> ( )
+s| : math-add dup s" a" map-get swap s" b" map-get + map-new swap s" sum" swap map-set s" " swap <reply> ; | <evaluate>
+s" math-add" <'> drop  s" math.add" swap <register>
+." HANDLE-ADD " . cr
+
+# math.mul: same shape, * instead of + and "product" key.
+s| : math-mul dup s" a" map-get swap s" b" map-get * map-new swap s" product" swap map-set s" " swap <reply> ; | <evaluate>
+s" math-mul" <'> drop  s" math.mul" swap <register>
+." HANDLE-MUL " . cr
+
+# --- Call each ------------------------------------------------------------
+
+map-new s" a" 17 map-set s" b" 25 map-set
+s" math.add" swap <call>
+dup s" sum" map-get  ." SUM " . cr  drop
+
+map-new s" a" 6 map-set s" b" 7 map-set
+s" math.mul" swap <call>
+dup s" product" map-get  ." PROD " . cr  drop
+
+# --- <list> + <stats> -----------------------------------------------------
+
+<list> array-length . cr   # → LIST-COUNT 2
+
+s" math.add" <stats> s" total_handled" map-get . cr   # → 1
+s" math.mul" <stats> s" total_handled" map-get . cr   # → 1
+
+# Stats on a name that's not registered must report not-found.
+# map-get consumes the map and pushes the value; . consumes it.
+s" math.does-not-exist" <stats> s" error" map-get  ." MISS " . cr
+
+# --- <detach> + verify ----------------------------------------------------
+
+s" math.add" <stats> s" handle" map-get  <detach>
+s" math.add" <stats> s" detached" map-get  ." DETACHED " . cr
+
+# Calling a detached service still works.
+map-new s" a" 1 map-set s" b" 2 map-set
+s" math.add" swap <call>
+dup s" sum" map-get  ." DETACHED-SUM " . cr  drop
+
+# --- Unregister both ------------------------------------------------------
+
+s" math.add" <stats> s" handle" map-get <unregister>
+s" math.mul" <stats> s" handle" map-get <unregister>
+
+# After unregister, <list> goes back to its starting count.
+<list> array-length . cr   # → 0
+
+30.0 pipeline-wait-timeout!
+." DONE" cr
