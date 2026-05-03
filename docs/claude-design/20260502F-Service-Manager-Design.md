@@ -29,7 +29,7 @@ This doc captures the corrected design. Phase 1 work on the branch (moodycamel d
 
 Multi-MCP-session cooperation: one operator, multiple TUI clients each driving a long-running interpreter session on the deployment host, services exposed by one session and called by another. Concrete patterns:
 
-- Session A loads a 100MB corpus into a service's heap; sessions B/C call `service-call corpus.lookup …` to query without re-loading.
+- Session A loads a 100MB corpus into a service's heap; sessions B/C call `<call> corpus.lookup …` to query without re-loading.
 - Session A registers a fitness oracle; session B watches its progress; session C calls it on ad-hoc inputs.
 - Session A defines a complex domain-language interpreter as a service; session B asks A's service "evaluate this expression."
 
@@ -76,7 +76,7 @@ Multi-MCP-session cooperation: one operator, multiple TUI clients each driving a
 1. **`ServiceManager` is a server-wide singleton** — one per `McpServer`, parallel to `ChannelService`. Not session-owned.
 2. **The manager owns ONE drain thread.** Not per-service. The thread subscribes to a wildcard pattern (`etil.service.**.req`), drains as messages arrive, dispatches to the matching service's handler.
 3. **The manager owns ONE `ExecutionContext`** — the *service execution context*. Not an `Interpreter` — an `ExecutionContext`, which is the runtime substrate (data stack, call stack, dictionary reference, heap, permissions slot) without the parsing/REPL machinery. Used for ALL handler invocations; permissions and `session_id` swapped per-request.
-4. **The manager owns a SHARED services-dictionary.** Bootstrapped with built-ins. Registrants compile handler source into it via `service-evaluate`. All services can call each other's helper words within this dictionary.
+4. **The manager owns a SHARED services-dictionary.** Bootstrapped with built-ins. Registrants compile handler source into it via `<evaluate>`. All services can call each other's helper words within this dictionary.
 5. **Reply path is Manifold publish/subscribe**, not `std::promise`. A unique reply channel per request; the caller subscribes before publishing the request and drains the reply on its own thread. This adds one dispatcher hop on the reply but eliminates an entire parallel queueing/futex mechanism.
 
 ---
@@ -92,17 +92,17 @@ s| : my-add-handler  ( request-args -- result-args )
      swap s" b" map-get
      +
      map-new swap s" sum" swap map-set ; |
-service-evaluate
+<evaluate>
 
 # Get the xt of the just-defined word from the services-dict.
-s" my-add-handler" service-tick
+s" my-add-handler" <'>
 
 # Register it as the handler for "math.add".
-s" math.add" swap service-register   # ( name xt -- handle )
+s" math.add" swap <register>   # ( name xt -- handle )
 
 # In a CALLER session (different MCP session) — call the service.
 map-new 3 s" a" swap map-set 4 s" b" swap map-set
-s" math.add" swap service-call       # ( name args -- result )
+s" math.add" swap <call>       # ( name args -- result )
 s" sum" map-get .                    # prints 7
 ```
 
@@ -111,35 +111,36 @@ s" sum" map-get .                    # prints 7
 - The handler runs **in the Service Manager's thread + ExecutionContext**, NOT in the registrant's interpreter. The registrant can be at the REPL prompt, blocked on a long computation, or even gone (if the service is detached) — the handler still fires.
 - The handler runs with **the registrant's `RolePermissions` snapshot** (captured at register time). This is what authorizes the handler's actions inside the service ctx.
 - The handler runs with **the registrant's `session_id` set on the ctx** (per the user's Q3 answer). When the handler publishes on Manifold channels, those publishes carry the registrant's session_id as origin — the operator can audit "session A's service published on channel Y" cleanly.
-- The handler can call **any word in the services-dictionary** (built-ins + anything any registrant has defined via `service-evaluate`). It cannot call words from the registrant's session-private dictionary.
+- The handler can call **any word in the services-dictionary** (built-ins + anything any registrant has defined via `<evaluate>`). It cannot call words from the registrant's session-private dictionary.
 - The handler's `type cr` output goes to **the caller's stdout** (the operator wants to see what their call produced). Achieved by swapping the manager's ctx `out_` to point at the caller's `out_` for the duration of the call.
-- The caller's `service-call` blocks until the handler replies or until `pipeline-wait-timeout!` fires.
+- The caller's `<call>` blocks until the handler replies or until `pipeline-wait-timeout!` fires.
 
 ---
 
 ## 5. TIL surface
 
-10 words. Decomposed define/register per Q2.
+10 words. Decomposed define/register per Q2. Naming convention: **angle-bracket prefix** (`<...>`) marks every Service Manager surface word, distinguishing it visually from session-local TIL words and from Manifold's `channel-*` / `obs-*` families. The `<'>` word is the services-side analog of the standard tick `'`.
 
 ```
-service-evaluate     ( source-str -- )                        # compile source into services-dict
-service-tick         ( word-name-str -- xt | 0 )              # look up xt in services-dict
-service-register     ( name xt -- handle )                    # register xt as handler for name
-service-unregister   ( handle -- )                            # remove handler
-service-detach       ( handle -- )                            # service outlives owner session
-service-call         ( name args-map -- result-map )          # synchronous; blocks
-service-call-async   ( name args-map -- request-id reply-obs )# non-blocking
-service-reply        ( request-id result-map -- )             # called from inside handler
-service-list         ( -- array-of-maps )                     # introspection
-service-stats        ( name -- map )                          # introspection per service
+<evaluate>     ( source-str -- )                        # compile source into services-dict
+<'>            ( word-name-str -- xt | 0 )              # look up xt in services-dict (services-side tick)
+<register>     ( name xt -- handle )                    # register xt as handler for name
+<unregister>   ( handle -- )                            # remove handler
+<detach>       ( handle -- )                            # service outlives owner session
+<call>         ( name args-map -- result-map )          # synchronous; blocks
+<call-async>   ( name args-map -- request-id reply-obs )# non-blocking
+<reply>        ( request-id result-map -- )             # called from inside handler
+<list>         ( -- array-of-maps )                     # introspection
+<stats>        ( name -- map )                          # introspection per service
 ```
 
 Notes:
 
-- **`service-evaluate` is THE bridge** from session-private TIL source to the services-dict. Source is interpreted against the manager's services-dict. Definitions land there. Anything the source LEAVES on the stack is left on the *caller session's* stack, so the source can end with `' some-word` to push an xt — but the cleaner pattern is to define then `service-tick` separately.
-- **`service-tick`** is parallel to the standard `'` (tick) but operates on the services-dict instead of the session's dict. Returns 0 (or pushes false; conditional-return convention TBD at implementation time) on miss.
-- **`service-call` cycle detection** — the manager maintains a per-call `call_chain` of `(service_name, caller_session_id)`; a handler that calls another service whose handler calls back into the first detects the cycle before enqueue.
-- **`service-reply`** uses a thread-local "current request_id" the manager sets before invoking the handler. The `request-id` argument is required for forward-compat (P2-style out-of-order replies in a future version) but v1 ignores it and always replies to the current in-flight request, logging a warning if the arg doesn't match.
+- **`<evaluate>` is THE bridge** from session-private TIL source to the services-dict. Source is interpreted against the manager's services-dict. Definitions land there. Anything the source LEAVES on the stack is left on the *caller session's* stack, so the source can end with `' some-word` to push an xt — but the cleaner pattern is to define then `<'>` separately.
+- **`<'>`** is parallel to the standard `'` (tick) but operates on the services-dict instead of the session's dict. The angle-bracket form keeps the semantic association ("`<'>` is `'` for the services namespace") while making the namespace explicit at every call site. Returns 0 (or pushes false; conditional-return convention TBD at implementation time) on miss.
+- **`<call>` cycle detection** — the manager maintains a per-call `call_chain` of `(service_name, caller_session_id)`; a handler that calls another service whose handler calls back into the first detects the cycle before enqueue.
+- **`<reply>`** uses a thread-local "current request_id" the manager sets before invoking the handler. The `request-id` argument is required for forward-compat (P2-style out-of-order replies in a future version) but v1 ignores it and always replies to the current in-flight request, logging a warning if the arg doesn't match.
+- **Naming rationale.** The angle brackets make Service Manager calls instantly recognizable in TIL source ("this word crosses sessions"), avoid the visual overhead of a long `service-` prefix, and `<'>` preserves the convention that lookup-an-xt is spelled with a tick. The angle-bracket characters `<` and `>` are valid in TIL word names (the tokenizer treats them as ordinary characters; existing precedent: comparison ops `<`, `>`, `<=`, `>=` already use them as standalone words).
 
 ---
 
@@ -215,7 +216,7 @@ private:
     std::atomic<uint64_t>         next_request_id_{1};
 
     // Currently-handling request — set by drain thread before invoke;
-    // read by service-reply (which runs on the same thread).
+    // read by <reply> (which runs on the same thread).
     thread_local static ServiceRequest* current_request_;
 };
 
@@ -228,13 +229,13 @@ private:
 - `handler_xt` refcounted. Released on unregister.
 - `services_by_session_` reverse index — `Session::~Session()` cleanup looks up which services this session registered, cascades unregisters for non-detached.
 - `wildcard_subject_` — the manager's drain thread reads from this. Single subscription matches all `etil.service.*.req` channels.
-- `current_request_` thread-local — `service-reply` consults it. P1 strategy from `502D` §11 F2 (one in-flight request per call, no per-id lookup).
+- `current_request_` thread-local — `<reply>` consults it. P1 strategy from `502D` §11 F2 (one in-flight request per call, no per-id lookup).
 
 ---
 
 ## 7. Hot path
 
-`service-call name args-map` (caller side):
+`<call> name args-map` (caller side):
 
 1. Look up `name` in `services_` (read under `mu_`); fast hash-map.
 2. RBAC check: `caller.permissions->services_call_grants` pattern-match. Audit fires either way.
@@ -254,7 +255,7 @@ Manager drain thread (one global loop):
 5. Set `current_request_` thread-local to the request.
 6. Save `service_ctx_->permissions()` and `session_id()`. Set them to `entry.owner_permissions` and `entry.owner_session_id` (per Q3).
 7. Save `service_ctx_->out_`. Set it to caller's stdout (looked up from McpServer's session map by caller_session_id).
-8. Execute `entry.handler_xt` against `service_ctx_`. Handler runs; calls `service-reply` which publishes on the reply channel; returns.
+8. Execute `entry.handler_xt` against `service_ctx_`. Handler runs; calls `<reply>` which publishes on the reply channel; returns.
 9. Restore `out_`, `session_id`, `permissions`. Clear `current_request_`. Bump counters.
 
 Failure modes per §11.
@@ -266,16 +267,16 @@ Failure modes per §11.
 **Define a handler:**
 
 ```forth
-s| : my-handler ( args ) ... ; |  service-evaluate
+s| : my-handler ( args ) ... ; |  <evaluate>
 ```
 
-The source is interpreted against `services_dict_` on the caller session's thread (caller's interpret-tool worker thread or REPL thread). Definitions land in the services-dict permanently. `service-evaluate` does NOT spawn the manager's drain thread — that's already running.
+The source is interpreted against `services_dict_` on the caller session's thread (caller's interpret-tool worker thread or REPL thread). Definitions land in the services-dict permanently. `<evaluate>` does NOT spawn the manager's drain thread — that's already running.
 
 **Register:**
 
 ```forth
-s" my-handler" service-tick   # ( -- xt )
-s" math.add" swap service-register   # ( name xt -- handle )
+s" my-handler" <'>   # ( -- xt )
+s" math.add" swap <register>   # ( name xt -- handle )
 ```
 
 - RBAC: requires `services_enabled` AND `services_register`.
@@ -327,9 +328,9 @@ bool services_admin    = false;             // list/stats/admin
 RBAC checks at TIL primitive entry, before any work. Pattern from `feedback_actionable_errors.md`: error message names the word, the missing permission, and the remediation (TIL form for role-admin words OR roles.json edit + restart).
 
 `services_admin` is required to:
-- `service-unregister` a service the caller didn't register (admin-side cleanup of orphans).
+- `<unregister>` a service the caller didn't register (admin-side cleanup of orphans).
 - Register names matching reserved patterns (e.g., `etil.system.*`).
-- Always allowed `service-list` / `service-stats` regardless of services_enabled (defer until a leak concern emerges; current default = anyone with `services_enabled` can list).
+- Always allowed `<list>` / `<stats>` regardless of services_enabled (defer until a leak concern emerges; current default = anyone with `services_enabled` can list).
 
 ---
 
@@ -339,7 +340,7 @@ The `RouteOwnership` machinery shipped in Phase 2 covers this design unchanged:
 
 - **Routes the manager itself installs** (the wildcard request-channel subscription, audit channels) — `RouteOwner::Process`. Immortal.
 - **Routes a service handler installs during execution** — `RouteOwner::Service`, with `service_handle` populated; `session_id` populated with the registrant's session_id (per Q3). Two-way indexing (by session AND by service) means: if registrant session ends and service is non-detached → cascade via session index; if service is unregistered → cascade via service index.
-- **Routes a caller installs** (e.g., the per-call reply channel subscription) — `RouteOwner::Session`, caller's session_id. Caller's `service-call` removes the reply route on completion or timeout. If caller's session dies mid-call, the cascade in `Session::~Session()` cleans up.
+- **Routes a caller installs** (e.g., the per-call reply channel subscription) — `RouteOwner::Session`, caller's session_id. Caller's `<call>` removes the reply route on completion or timeout. If caller's session dies mid-call, the cascade in `Session::~Session()` cleans up.
 
 No new cleanup code needed in this design beyond what Phase 2 already shipped.
 
@@ -349,14 +350,14 @@ No new cleanup code needed in this design beyond what Phase 2 already shipped.
 
 | Failure | Detected | Behavior |
 |---|---|---|
-| Service not found at call time | caller pre-enqueue | `service-call` pushes false; error names the service; pointer to `service-list` |
-| RBAC denial (services_enabled / call_grants) | caller pre-enqueue | `service-call` pushes false; error names missing permission |
-| Caller deadline expiry | caller `obs-subscribe` drain | `service-call` removes reply route, pushes false; eventual handler reply silently dropped |
+| Service not found at call time | caller pre-enqueue | `<call>` pushes false; error names the service; pointer to `<list>` |
+| RBAC denial (services_enabled / call_grants) | caller pre-enqueue | `<call>` pushes false; error names missing permission |
+| Caller deadline expiry | caller `obs-subscribe` drain | `<call>` removes reply route, pushes false; eventual handler reply silently dropped |
 | Manager drain thread can't decode request payload | drain thread | Skips message, audits on `etil.aaa.audit.service.malformed-request` |
 | Handler throws / faults | drain thread try-catch | Reply published with `{error: "<reason>"}`; service.total_failed++ |
-| Handler doesn't call service-reply | drain thread post-handler check | Reply with `{error: "handler did not call service-reply"}` |
+| Handler doesn't call <reply> | drain thread post-handler check | Reply with `{error: "handler did not call <reply>"}` |
 | Service unregistered mid-flight | caller (via timeout) + drain thread (looking up unknown service) | Both paths handled symmetrically |
-| Service handler invokes service-call recursively, creating cycle | call_chain check in caller pre-enqueue | `service-call` pushes false; error names the cycle |
+| Service handler invokes <call> recursively, creating cycle | call_chain check in caller pre-enqueue | `<call>` pushes false; error names the cycle |
 | Owner session destroyed | `Session::~Session()` → `services_->on_session_destroyed` | Cascade-unregister non-detached services; preserve detached |
 
 ---
@@ -365,7 +366,7 @@ No new cleanup code needed in this design beyond what Phase 2 already shipped.
 
 - **F1: `ServiceExecutionContext`** — single `ExecutionContext` owned by the `ServiceManager`. NOT an `Interpreter`. Has its own data stack, call stack, and points at the services-dictionary. The `permissions` and `session_id` are swapped per-handler-invocation (RAII guard); `out_` is swapped to point at the caller's stdout for the duration. Refcounted heap state (HeapMap, etc.) is global to the process so no copying needed.
 - **F2: Drain thread** — single `std::thread` owned by `ServiceManager`. Runs `drain_loop()` for the manager's lifetime. Subscribes to `etil.service.**.req` (wildcard) and processes one message at a time. Bounded shutdown matching `ThreadDispatcher::shutdown` discipline (set stop, wake via `obs-stop` or sentinel, join with timeout-then-detach).
-- **F3: Services-dictionary** — a `Dictionary` instance owned by `ServiceManager`. Bootstrapped with built-ins by the same code that bootstraps session dictionaries (factor out the bootstrap into a callable function). Registrants compile their handler source into it via `service-evaluate`. Visible only via `service-tick`; sessions cannot otherwise reach into it.
+- **F3: Services-dictionary** — a `Dictionary` instance owned by `ServiceManager`. Bootstrapped with built-ins by the same code that bootstraps session dictionaries (factor out the bootstrap into a callable function). Registrants compile their handler source into it via `<evaluate>`. Visible only via `<'>`; sessions cannot otherwise reach into it.
 - **F4: RouteOwnership cascade** — already shipped Phase 2 v2.16.2. Covers cleanup with no additional code in this design.
 
 What's gone vs `502D` §11:
@@ -398,10 +399,10 @@ Mostly unchanged from `502D` §12, with two new entries:
 1. **Wall-clock cancellation inside the handler** — `pipeline-wait-timeout!` covers the *caller's* wait. The drain thread's handler-invocation can run forever if the handler is uncooperative. Tick-budget machinery from v2.15.4 applies (every TIL primitive ticks); a runaway native call from a primitive isn't bounded. Acceptable for v1.
 2. **EvolutionEngine in the services-dict context** — does the manager's `ExecutionContext` get an `EvolutionEngine`? Lazy or eager? Probably yes (services that do evolution work need it); decide between "shared with the server's engine" or "manager has its own". Defer to implementation time.
 3. **Service-to-service cycle detection** — implemented in §5/§7 via call_chain. Tested in implementation plan.
-4. **HeapObservable streaming replies** — out of scope; future `service-call-stream` if requested.
+4. **HeapObservable streaming replies** — out of scope; future `<call-stream>` if requested.
 5. **Per-caller rate limits** — defer to first overload incident.
-6. **`service-list` admin permissions** — v1: any session with `services_enabled` can list. Revisit if leak emerges.
-7. **NEW: `service-evaluate` source compilation context** — when source is interpreted, what `ExecutionContext` is used? Probably a **transient ctx pointing at the services-dict**, distinct from the manager's drain-thread ctx (so a registrant's `service-evaluate` doesn't interfere with an in-flight handler invocation). Implementation will need to confirm.
+6. **`<list>` admin permissions** — v1: any session with `services_enabled` can list. Revisit if leak emerges.
+7. **NEW: `<evaluate>` source compilation context** — when source is interpreted, what `ExecutionContext` is used? Probably a **transient ctx pointing at the services-dict**, distinct from the manager's drain-thread ctx (so a registrant's `<evaluate>` doesn't interfere with an in-flight handler invocation). Implementation will need to confirm.
 8. **NEW: Services-dict bootstrap** — what built-ins land in the services-dict? Probably the same set as session dicts (numerics, stack ops, control flow, map/array/string ops, channel ops). Refactor the existing bootstrap call to operate on a parameter Dictionary instead of always the session's. Touch points TBD at implementation time.
 
 ---
@@ -420,10 +421,10 @@ The new plan will:
 
 Estimated phase shape (refine in the plan):
 
-- Phase 3 (v2.16.3): Bootstrap-Dictionary refactor + services-dictionary instantiation + `service-evaluate` + `service-tick`. Tests: round-trip a TIL definition through the services-dict.
-- Phase 4 (v2.16.4): `ServiceManager` core types + drain thread + wildcard subscription + handler invocation under swapped-permissions/session_id ctx. No TIL `service-register` yet — drive via C++ test fixtures.
-- Phase 5 (v2.16.5): TIL `service-register` + `service-unregister` + `service-call` + `service-reply` + cycle detection.
-- Phase 6 (v2.16.6): `service-call-async` + `service-detach` + `service-list` + `service-stats`.
+- Phase 3 (v2.16.3): Bootstrap-Dictionary refactor + services-dictionary instantiation + `<evaluate>` + `<'>`. Tests: round-trip a TIL definition through the services-dict.
+- Phase 4 (v2.16.4): `ServiceManager` core types + drain thread + wildcard subscription + handler invocation under swapped-permissions/session_id ctx. No TIL `<register>` yet — drive via C++ test fixtures.
+- Phase 5 (v2.16.5): TIL `<register>` + `<unregister>` + `<call>` + `<reply>` + cycle detection.
+- Phase 6 (v2.16.6): `<call-async>` + `<detach>` + `<list>` + `<stats>`.
 - Phase 7 (v2.16.7): Benchmarks (merge gate).
 - Phase 8 (v2.16.8): README + CLAUDE.md + multi-session E2E + super-push.
 
@@ -435,7 +436,7 @@ Total: 6 patch commits (was 7 in `502E`; one fewer because moodycamel work is fo
 
 - One subsystem: **`etil::services::ServiceManager`**. Server-wide singleton.
 - **Single drain thread + single `ExecutionContext`** owned by the manager. Not an Interpreter.
-- **Shared services-dictionary** that all registrants compile into via `service-evaluate`.
+- **Shared services-dictionary** that all registrants compile into via `<evaluate>`.
 - **10 TIL words**: `service-{evaluate, tick, register, unregister, detach, call, call-async, reply, list, stats}`.
 - **5 RBAC fields** in `RolePermissions` — already shipped Phase 2 (v2.16.2).
 - **4 internal facilities** (F1 ServiceExecutionContext, F2 drain thread, F3 services-dict, F4 RouteOwnership cascade — F4 already shipped).

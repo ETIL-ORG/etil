@@ -14,7 +14,7 @@
 This plan supersedes `20260502E`. It carries the v0/v1 lesson per `502C` §8 + `502F` §15: **each touch point includes a "Current behavior" subsection** that confirms the cited code pattern exists. Plus the design corrections from `502F`:
 
 - One drain thread + one `ExecutionContext` (manager-owned), NOT per-service.
-- Shared services-dictionary; registrants compile via `service-evaluate`.
+- Shared services-dictionary; registrants compile via `<evaluate>`.
 - Replies via Manifold subscriptions, NOT `std::promise`.
 - Handler ctx carries the registrant's `session_id` (Q3) so publishes attribute correctly.
 - moodycamel was reverted (K2 chosen). Phase 2 (RouteOwnership) carries forward unchanged.
@@ -29,10 +29,10 @@ Implement everything in `20260502F`:
 - New subsystem `etil::services` (header + impl + tests + benchmarks)
 - `ServiceManager` singleton parallel to `ChannelService` on `McpServer`
 - One drain thread that subscribes to `etil.service.**.req` (wildcard) and dispatches to handlers
-- Manager-owned `InterpreterBundle` (services-bundle): Dictionary, Interpreter, EvolutionEngine, SelectionEngine. The Interpreter is used by `service-evaluate` for compilation AND by the drain thread for handler invocation. Single bundle per server.
-- Cycle detection for service-call → service-call (via per-call `call_chain`)
+- Manager-owned `InterpreterBundle` (services-bundle): Dictionary, Interpreter, EvolutionEngine, SelectionEngine. The Interpreter is used by `<evaluate>` for compilation AND by the drain thread for handler invocation. Single bundle per server.
+- Cycle detection for <call> → <call> (via per-call `call_chain`)
 - Audit publications on `etil.aaa.audit.service.{registered, unregistered, detached, called, malformed-request}`
-- Benchmarks with merge-gate numerical targets (P50 < 10µs, P99 < 50µs intra-process service-call; Manifold publish > 1M msg/s)
+- Benchmarks with merge-gate numerical targets (P50 < 10µs, P99 < 50µs intra-process <call>; Manifold publish > 1M msg/s)
 
 **Out of scope** (per `502F` §1, §14): streaming replies, cross-process services, A1/A2 from `20260426B` §5 (separate future doc), per-caller rate limits, services_admin UI tooling.
 
@@ -52,10 +52,10 @@ ff65c96  v2.16.1  Phase 1 — moodycamel ConcurrentQueue dependency landing  (re
 
 This plan adds 6 more patch commits:
 
-- **v2.16.4** — Phase 3: bootstrap-Dictionary refactor + services-bundle + `service-evaluate` + `service-tick`
+- **v2.16.4** — Phase 3: bootstrap-Dictionary refactor + services-bundle + `<evaluate>` + `<'>`
 - **v2.16.5** — Phase 4: `ServiceManager` core (types, drain thread, wildcard subscription, handler invocation under swapped permissions/session_id ctx). Driven via C++ test fixtures (no TIL register/call yet).
-- **v2.16.6** — Phase 5: TIL `service-register`, `service-unregister`, `service-call`, `service-reply` + cycle detection
-- **v2.16.7** — Phase 6: TIL `service-call-async`, `service-detach`, `service-list`, `service-stats`
+- **v2.16.6** — Phase 5: TIL `<register>`, `<unregister>`, `<call>`, `<reply>` + cycle detection
+- **v2.16.7** — Phase 6: TIL `<call-async>`, `<detach>`, `<list>`, `<stats>`
 - **v2.16.8** — Phase 7: Benchmarks (`tests/benchmark/service_rpc_latency.cpp` + `manifold_throughput.cpp`) — merge gate
 - **v2.16.9** — Phase 8: README + CLAUDE.md + multi-session E2E + super-push prep
 
@@ -65,17 +65,17 @@ If a phase exceeds expected LOC by >50%, split at sensible boundaries (Phase 4 m
 
 ---
 
-## 3. Phase 3 — Bootstrap-Dictionary refactor + services-bundle + service-evaluate / service-tick
+## 3. Phase 3 — Bootstrap-Dictionary refactor + services-bundle + <evaluate> / <'>
 
 **v2.16.4.**
 
-**Goal:** the Service Manager exists as a server-wide subsystem holding its own `InterpreterBundle` (services-bundle). TIL words `service-evaluate` and `service-tick` work — they compile/look-up against the services-bundle's Dictionary. No registry yet, no drain thread yet, no `service-register` yet.
+**Goal:** the Service Manager exists as a server-wide subsystem holding its own `InterpreterBundle` (services-bundle). TIL words `<evaluate>` and `<'>` work — they compile/look-up against the services-bundle's Dictionary. No registry yet, no drain thread yet, no `<register>` yet.
 
 **Current behavior (verified):**
 
 - `bootstrap_interpreter(mode, out, err, startup_files)` lives at `include/etil/core/interpreter_bootstrap.hpp:73`. Returns a `unique_ptr<InterpreterBundle>` (Dictionary + Interpreter + Selection + Evolution). Used today by `examples/simple_repl.cpp:404` (REPL) and `src/mcp/session.cpp` (each MCP session creates one). **No refactor needed** — this function is exactly what we want; we'll call it for the services-bundle the same way.
-- `Interpreter::evaluate_string(const std::string& code)` lives at `include/etil/core/interpreter.hpp:59`. Already used by the MCP `interpret` tool (via the v2.14.1 fix). We'll call it from `service-evaluate` to compile source into the services-bundle's Dictionary.
-- `Dictionary::lookup(const std::string& name)` returns `std::optional<WordImpl*>` (verify exact signature at implementation; the existing `prim_tick` uses it). We'll use the same call from `service-tick`.
+- `Interpreter::evaluate_string(const std::string& code)` lives at `include/etil/core/interpreter.hpp:59`. Already used by the MCP `interpret` tool (via the v2.14.1 fix). We'll call it from `<evaluate>` to compile source into the services-bundle's Dictionary.
+- `Dictionary::lookup(const std::string& name)` returns `std::optional<WordImpl*>` (verify exact signature at implementation; the existing `prim_tick` uses it). We'll use the same call from `<'>`.
 - `McpServer` is constructed in `src/mcp/mcp_server.cpp`; `channels_` is instantiated near the top of the constructor. The parallel `services_` field will be instantiated right after `channels_`.
 
 **Files to add:**
@@ -93,7 +93,7 @@ If a phase exceeds expected LOC by >50%, split at sensible boundaries (Phase 4 m
 - `include/etil/core/execution_context.hpp` — add `etil::services::ServiceManager* services()` accessor parallel to `channels()` (line 315). Forward-declare in `etil::services` namespace.
 - `src/core/execution_context.cpp` — wire the accessor.
 - `src/mcp/tool_handlers.cpp` (or wherever per-call ExecutionContext is set up) — set `ctx.set_services(server->services_.get())` on per-call ctx setup, parallel to the existing `set_channels` call.
-- `src/core/primitives.cpp` — register `service-evaluate` and `service-tick` in `prim_table[]`.
+- `src/core/primitives.cpp` — register `<evaluate>` and `<'>` in `prim_table[]`.
 - `src/CMakeLists.txt` — add new `ETIL_SERVICES_SOURCES` list, gated on a new `option(ETIL_BUILD_SERVICES "Build cross-session Service Registry" ON)` — re-add the option that was reverted in v2.16.3.
 - `data/help.til` — help metadata for the 2 new words.
 - `tests/CMakeLists.txt` — add `unit/test_service_evaluate.cpp` to `etil_tests`.
@@ -104,12 +104,12 @@ If a phase exceeds expected LOC by >50%, split at sensible boundaries (Phase 4 m
 **TIL surface:**
 
 ```
-service-evaluate ( source-str -- )
+<evaluate> ( source-str -- )
     Compile source against the services-bundle's Dictionary.
     Definitions land there, not in the caller's session dict.
     Anything the source leaves on the stack is left on the CALLER's stack.
 
-service-tick ( word-name-str -- xt | 0 )
+<'> ( word-name-str -- xt | 0 )
     Look up word-name in the services-bundle's Dictionary.
     Push xt on success, 0 on miss.
 ```
@@ -118,10 +118,10 @@ service-tick ( word-name-str -- xt | 0 )
 
 **Test plan (`tests/unit/test_service_evaluate.cpp`):**
 
-- Compile a simple definition via `service-evaluate`: assert it lands in services-bundle's Dictionary, NOT in the caller's dict.
-- `service-tick` returns the xt of a previously-defined word.
-- `service-tick` returns 0 (or pushes false per conditional-return convention) for an undefined word.
-- `service-evaluate` followed by direct execution via `execute_xt` (C++ side) — confirm the xt is callable.
+- Compile a simple definition via `<evaluate>`: assert it lands in services-bundle's Dictionary, NOT in the caller's dict.
+- `<'>` returns the xt of a previously-defined word.
+- `<'>` returns 0 (or pushes false per conditional-return convention) for an undefined word.
+- `<evaluate>` followed by direct execution via `execute_xt` (C++ side) — confirm the xt is callable.
 
 **Change shape:** ~250 LOC + tests.
 
@@ -131,7 +131,7 @@ service-tick ( word-name-str -- xt | 0 )
 
 **v2.16.5.**
 
-**Goal:** the manager's drain thread runs. It subscribes to `etil.service.**.req`, drains messages, looks up the matching service entry, swaps in registrant's permissions + session_id, invokes the handler-xt, restores ctx state. No TIL `service-register` yet — driven by C++ test fixtures.
+**Goal:** the manager's drain thread runs. It subscribes to `etil.service.**.req`, drains messages, looks up the matching service entry, swaps in registrant's permissions + session_id, invokes the handler-xt, restores ctx state. No TIL `<register>` yet — driven by C++ test fixtures.
 
 **Current behavior (verified):**
 
@@ -206,7 +206,7 @@ void ServiceManager::invoke_handler(const ServiceEntry& entry, const Message& ms
 
 - Register a C++ handler via internal `register_handler` API. Publish a request on `etil.service.<name>.req`. Verify the handler fires on the drain thread; verify the manager's ctx has the registrant's permissions + session_id during the invocation; verify they're restored after.
 - Register two handlers with different `session_id`s. Publish to each; verify the right handler fires for each.
-- Handler that calls `service-call` to itself (cycle); verify call_chain detects.
+- Handler that calls `<call>` to itself (cycle); verify call_chain detects.
 - Handler that throws; verify the error path publishes a reply with `error` field.
 
 **Change shape:** ~400 LOC + tests. **Possible split:** 4a (drain thread + wildcard sub setup) → 4b (handler invocation + permissions swap + cycle detect) → 4c (cleanup hooks). Single commit unless LOC overruns.
@@ -217,36 +217,36 @@ void ServiceManager::invoke_handler(const ServiceEntry& entry, const Message& ms
 
 **v2.16.6.**
 
-**Goal:** `service-register`, `service-unregister`, `service-call`, `service-reply` work from TIL. A registrant in session A can register a handler; a caller in session B can call it; the handler fires on the manager thread (per Phase 4); the reply round-trips via Manifold.
+**Goal:** `<register>`, `<unregister>`, `<call>`, `<reply>` work from TIL. A registrant in session A can register a handler; a caller in session B can call it; the handler fires on the manager thread (per Phase 4); the reply round-trips via Manifold.
 
 **Current behavior (verified):**
 
 - TIL primitives are registered in `prim_table[]` per `src/core/primitives.cpp:3791-3798`. New words slot in alongside existing service-* words from Phase 3.
-- `pipeline-wait-timeout!` (from v2.15.4) sets a process-global wall-clock deadline used by `service-call`'s reply wait. Read via `etil::core::get_pipeline_wait_timeout_seconds()` (verify exact name; mirrors `pipeline-wait-timeout!`'s impl).
-- `obs-message-write` and `channel-publish` patterns are the Manifold publish entry points — `service-call` uses one of these to publish its request + handler uses one for `service-reply`.
+- `pipeline-wait-timeout!` (from v2.15.4) sets a process-global wall-clock deadline used by `<call>`'s reply wait. Read via `etil::core::get_pipeline_wait_timeout_seconds()` (verify exact name; mirrors `pipeline-wait-timeout!`'s impl).
+- `obs-message-write` and `channel-publish` patterns are the Manifold publish entry points — `<call>` uses one of these to publish its request + handler uses one for `<reply>`.
 - `obs-subscribe` is what drives the caller's reply-channel drain. With v2.15.4's tick-budget fix + pipeline-wait-timeout, an `obs-take 1` followed by `obs-subscribe` blocks for one message or until deadline.
 
 **TIL surface:**
 
 ```
-service-register ( name xt -- handle )
+<register> ( name xt -- handle )
     name: service name (string)
-    xt:   handler xt (must be from services-bundle dict; use service-tick)
+    xt:   handler xt (must be from services-bundle dict; use <'>)
     Captures owner_permissions + owner_session_id from caller's ctx.
     Returns integer handle.
     Permission: services_enabled AND services_register.
 
-service-unregister ( handle -- )
+<unregister> ( handle -- )
     Caller must be the registrant or have services_admin.
     Cascades route cleanup (already covered by Phase 2 RouteOwnership).
     Permission: services_enabled.
 
-service-call ( name args-map -- result-map )
+<call> ( name args-map -- result-map )
     Synchronous. Subscribes to per-call reply channel; publishes request;
     drains reply for one message; honors pipeline-wait-timeout!.
     Permission: services_enabled AND services_call_grants matches.
 
-service-reply ( request-id result-map -- )
+<reply> ( request-id result-map -- )
     Called from inside the handler. Publishes result-map on the
     current request's reply_channel. Uses thread-local current_request_
     (set by manager's invoke_handler). The request-id arg is required for
@@ -282,20 +282,20 @@ service-reply ( request-id result-map -- )
 
 **v2.16.7.**
 
-**Goal:** `service-call-async`, `service-detach`, `service-list`, `service-stats`.
+**Goal:** `<call-async>`, `<detach>`, `<list>`, `<stats>`.
 
 **Current behavior (verified):**
 
-- `HeapObservable` is the return type for async primitives. `service-call-async` returns `( request-id reply-obs )` — the observable yields the result-map once when the reply arrives.
-- `service-detach` is a flag flip on the entry; no infrastructure changes needed since the design (`502F` §10) makes detached services trivially supported.
+- `HeapObservable` is the return type for async primitives. `<call-async>` returns `( request-id reply-obs )` — the observable yields the result-map once when the reply arrives.
+- `<detach>` is a flag flip on the entry; no infrastructure changes needed since the design (`502F` §10) makes detached services trivially supported.
 
 **TIL surface:**
 
 ```
-service-call-async   ( name args-map -- request-id reply-obs )
-service-detach       ( handle -- )
-service-list         ( -- array-of-maps )    # each map: {name, owner_session_id, detached, total_handled, in_flight, created_at_us}
-service-stats        ( name -- map )         # per-service counters
+<call-async>   ( name args-map -- request-id reply-obs )
+<detach>       ( handle -- )
+<list>         ( -- array-of-maps )    # each map: {name, owner_session_id, detached, total_handled, in_flight, created_at_us}
+<stats>        ( name -- map )         # per-service counters
 ```
 
 **Files to modify:**
@@ -366,7 +366,7 @@ service-stats        ( name -- map )         # per-service counters
 ### 9.1 RBAC — actionable errors
 
 Every TIL word's RBAC denial includes (per `feedback_actionable_errors.md`):
-- The word that failed (e.g., `service-register`)
+- The word that failed (e.g., `<register>`)
 - The service name involved
 - The missing permission with its exact role-config field name (`services_register`)
 - The remediation (TIL form for role-admin words OR roles.json edit + restart)
@@ -377,11 +377,11 @@ Every service lifecycle event publishes onto `etil.aaa.audit.service.{registered
 
 ### 9.3 Wall-clock cancellation
 
-Caller's `service-call` honors `pipeline-wait-timeout!` (the v2.15.4 knob) for its `obs-subscribe` reply-drain deadline. No new timeout primitive.
+Caller's `<call>` honors `pipeline-wait-timeout!` (the v2.15.4 knob) for its `obs-subscribe` reply-drain deadline. No new timeout primitive.
 
 ### 9.4 Cycle detection
 
-Per Phase 4: each `ServiceRequest` carries `call_chain` of `(service_name, caller_session_id)` tuples; `service-call` checks before enqueue. Independent of Manifold's existing cycle detection (which doesn't apply here since reply path uses dedicated reply channels with unique names).
+Per Phase 4: each `ServiceRequest` carries `call_chain` of `(service_name, caller_session_id)` tuples; `<call>` checks before enqueue. Independent of Manifold's existing cycle detection (which doesn't apply here since reply path uses dedicated reply channels with unique names).
 
 ### 9.5 Channel cleanup
 
@@ -389,7 +389,7 @@ Already covered by Phase 2 (v2.16.2) `RouteOwnership` machinery. Service-handler
 
 ### 9.6 Concurrency
 
-The manager's `services_bundle_->interp` (and its underlying ExecutionContext) is single-threaded — the drain thread is the sole caller of `execute_xt` against it. `service-evaluate` runs on caller's thread and ALSO compiles into the same Dictionary, so it must serialize with the drain thread's xt invocation. Mutex `services_mu_` on the manager. Brief contention; service-evaluate is rare relative to service-call.
+The manager's `services_bundle_->interp` (and its underlying ExecutionContext) is single-threaded — the drain thread is the sole caller of `execute_xt` against it. `<evaluate>` runs on caller's thread and ALSO compiles into the same Dictionary, so it must serialize with the drain thread's xt invocation. Mutex `services_mu_` on the manager. Brief contention; <evaluate> is rare relative to <call>.
 
 ---
 
@@ -402,7 +402,7 @@ The manager's `services_bundle_->interp` (and its underlying ExecutionContext) i
 - **Long branch (already 5 commits + 6 more = 11 patch commits + the v2.16.0 minor bump).** Mitigation: rebase against master after each phase if master churns.
 - **`Session::~Session` destruction order.** Services must clean up BEFORE channels (services trigger their own route removals which need ChannelService alive). Test this explicitly.
 - **services-bundle's `EvolutionEngine` shared with the server's** (per E-Shared decision; `502F` §14 Q2). If a service handler calls `evolve-seed!`, it affects all sessions' evolution work. Document as an expected behavior; revisit if it becomes operationally surprising.
-- **`Interpreter::evaluate_string` from `service-evaluate` interleaves with drain thread's `execute_xt`** under the same Interpreter. Mutex on the manager (§9.6) handles this; brief contention but no deadlock risk since the drain thread doesn't take any other locks during invoke_handler.
+- **`Interpreter::evaluate_string` from `<evaluate>` interleaves with drain thread's `execute_xt`** under the same Interpreter. Mutex on the manager (§9.6) handles this; brief contention but no deadlock risk since the drain thread doesn't take any other locks during invoke_handler.
 
 ### 10.2 Open issues — disposition
 
@@ -411,10 +411,10 @@ Carried from `502F` §14:
 1. **Wall-clock cancellation inside the handler** — accepted as v1 limit (handler-side runaways bounded by tick budget per existing primitives).
 2. **EvolutionEngine sharing** — accepted: shared with server (E-Shared per user decision).
 3. **Service-to-service cycle detection** — implemented in Phase 4.
-4. **HeapObservable streaming replies** — out of scope; future `service-call-stream` if requested.
+4. **HeapObservable streaming replies** — out of scope; future `<call-stream>` if requested.
 5. **Per-caller rate limits** — defer to first overload incident.
-6. **`service-list` admin permissions** — v1: any session with `services_enabled` can list.
-7. **`service-evaluate` source compilation context** — single Interpreter on manager; serialized via mutex with drain-thread xt invocation.
+6. **`<list>` admin permissions** — v1: any session with `services_enabled` can list.
+7. **`<evaluate>` source compilation context** — single Interpreter on manager; serialized via mutex with drain-thread xt invocation.
 8. **Services-bundle bootstrap** — uses existing `bootstrap_interpreter(BootstrapMode::Mcp, ...)` unchanged.
 
 ---
@@ -426,7 +426,7 @@ The branch is mergeable when ALL of these are green:
 1. **Per-commit:** debug + release `scripts/build.sh all` + `scripts/test.sh all` pass.
 2. **Phase 7 benchmarks:** numerical targets met (or work restructured).
 3. **Phase 5 / 8 TIL fixtures:** new tests pass via auto-discovered CTest.
-4. **Channel-cleanup regression:** `tests/unit/test_route_ownership.cpp` (already shipped Phase 2) still passes; new test in Phase 5 asserts handler-installed-route is removed on service-unregister.
+4. **Channel-cleanup regression:** `tests/unit/test_route_ownership.cpp` (already shipped Phase 2) still passes; new test in Phase 5 asserts handler-installed-route is removed on <unregister>.
 5. **`scripts/inspect-nats.sh conns` baseline:** no new long-lived NATS connections from `etil-mcp-http` after deploy (services are in-process; broker count stays flat outside any NATS-using handler tests).
 6. **CI green** on the deploy-remote push.
 
@@ -440,9 +440,9 @@ When this branch lands on master, ETIL gains:
 
 - **`etil::services::ServiceManager`** — server-wide singleton parallel to `ChannelService`.
 - **One drain thread + one InterpreterBundle (services-bundle)** owned by the manager.
-- **Shared services-dictionary** registrants compile into via `service-evaluate`.
+- **Shared services-dictionary** registrants compile into via `<evaluate>`.
 - **10 TIL words**: `service-{evaluate, tick, register, unregister, detach, call, call-async, reply, list, stats}`.
-- **Sub-50µs P99 service-call latency** intra-process (benchmarked).
+- **Sub-50µs P99 <call> latency** intra-process (benchmarked).
 - **Structural channel cleanup** (Phase 2 already shipped): RouteOwnership cascade on session destruction + service unregister.
 - **Manifold publish/dispatch baseline** (the `502A` §3.1 gap closed in Phase 7 benchmarks).
 
