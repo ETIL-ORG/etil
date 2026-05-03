@@ -3305,6 +3305,75 @@ The `nats_sink` / `amqp_sink` set the following headers on each outbound message
 
 On the consumer side, reconstructing the original message requires only the `Msg-Codec` header to decode the payload. The other headers are used by the ingress route and by `channel-origin` / `channel-seq` for introspection.
 
+### V.9 Cross-Session Service Manager
+
+**Service Manager** is a server-wide subsystem (built on Manifold) that lets one session register a TIL handler under a name and lets any other session call it by that name. Requests round-trip via the `etil.service.<name>.req` / `etil.service.<name>.reply.<request-id>` channel pair; the handler runs against a shared *services-bundle* (its own Dictionary + Interpreter + Selection + Evolution) under the registrant's permissions and session-id, regardless of who's calling. Canonical design: `docs/claude-design/20260502F-Service-Manager-Design.md`. Implementation plan: `20260502G`.
+
+**The 10 TIL words (all gated on `services_enabled`):**
+
+| Word | Stack effect | Purpose |
+|---|---|---|
+| `<evaluate>` | `( source-str -- )` | Compile source into the services-bundle dict |
+| `<'>` | `( name-str -- xt true \| false )` | Look up an xt in the services-bundle dict |
+| `<register>` | `( name-str xt -- handle )` | Register handler-xt as service `name` (also requires `services_register`) |
+| `<unregister>` | `( handle -- )` | Remove a registration (registrant or `services_admin`) |
+| `<call>` | `( name-str args-map -- result-map )` | Synchronous call; result map carries an `error` key on failure (also requires a `services_call_grants` match) |
+| `<call-async>` | `( name-str args-map -- request-id-str reply-obs )` | Non-blocking variant; drain the observable for the reply |
+| `<reply>` | `( request-id-str result-map -- )` | Called from inside a handler to publish its reply (v1 ignores `request-id`; pass `s" "`) |
+| `<detach>` | `( handle -- )` | Service outlives the registrant's session (registrant or `services_admin`) |
+| `<list>` | `( -- array-of-maps )` | Per-service stat snapshots |
+| `<stats>` | `( name-str -- map )` | Single-service stat snapshot; returns `{error: "not-found", name: <name>}` on miss |
+
+**The 5 RBAC fields on `RolePermissions`:**
+
+| Field | Default | Controls |
+|---|---|---|
+| `services_enabled` | false | Master switch — gates every service-* word |
+| `services_register` | false | May call `<register>` at all |
+| `services_detach` | false | (reserved — current v1 enforcement uses owner-or-admin instead; see 502F §10) |
+| `services_call_grants` | `[]` | Pattern + allow/deny entries selecting which service names this role may `<call>` |
+| `services_admin` | false | List/stats/admin operations + may `<unregister>`/`<detach>` other sessions' services |
+
+`services_call_grants` matches with the same `*` (single segment) / `**` (any depth) semantics as `channel_grants`; the most-specific matching pattern wins, an explicit Deny on the most-specific match blocks the call.
+
+**Channel-cleanup semantics.** Service-installed routes (e.g. a handler that taps a NATS broker at register time) are tagged `RouteOwner::Service` so they tear down on `<unregister>` — covered by the Phase 2 (`v2.16.2`) `RouteOwnership` cascade. Per-call reply routes installed by `<call>` / `<call-async>` are tagged `RouteOwner::Session`, so they tear down if the caller's session ends mid-call. `<detach>` flips a flag on the entry so subsequent session destruction skips the cascade-unregister for that entry; the handler outlives the registrant.
+
+**Performance.** Sync `<call>` uses an inline-dispatch fast path (Phase 7 / `v2.16.8`): `dispatch_inline()` runs the handler on the caller's thread under a recursive bundle mutex, so the cv handoff to the manager's drain thread is bypassed. The drain thread still services `<call-async>` via the wildcard subscription on `etil.service.**.req`. Current cost is ~600µs per sync call (dominated by per-call route install/remove + JSON serialize/parse + audit publishes); Manifold itself measures 1–6M msg/s. The 10µs P99 target from `502F` §16 requires a further restructure (skip JSON, pre-installed reply-channel pool, batched audit). See `20260502G` §7.
+
+**Worked example** — a `math.add` service registered from session A, called from session B:
+
+```forth
+# --- session A: define + register ---
+# Compile the handler into the services-bundle dict.
+s| : math-add-handler
+     s" a" map-get  s" b" map-get  +
+     map-new swap s" sum" swap map-set
+     s" " swap <reply> ; | <evaluate>
+
+# Look up the just-defined xt and register it.
+s" math-add-handler" <'>
+0= if abort" services-bundle missing math-add-handler" then
+s" math.add" swap <register>     # ( name xt -- handle )
+." HANDLE " . cr
+
+# --- session B: call ---
+# Build args { "a": 17, "b": 25 } and call.
+map-new s" a" 17 map-set s" b" 25 map-set
+s" math.add" swap <call>          # ( name args -- result )
+
+# Inspect the result.
+dup s" sum" map-get  ." SUM " . cr  drop
+
+# --- session A: introspect + cleanup ---
+<list> array-length . cr           # how many services are registered
+s" math.add" <stats> s" total_handled" map-get . cr   # call counter
+
+# Unregister via the captured handle (or via <stats> lookup).
+s" math.add" <stats> s" handle" map-get <unregister>
+```
+
+The `tests/til/` directory has `test_service_basic.til`, `test_service_async.til`, and `test_service_e2e_multisession.til` exercising the surface end-to-end through the REPL.
+
 ---
 
 ## Appendix W: RolePermissions — complete reference

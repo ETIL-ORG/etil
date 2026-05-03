@@ -1,0 +1,51 @@
+# Copyright (c) 2026 Mark Deazley. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# test_service_async.til — Phase 6 fixture: <call-async>, <detach>,
+# <list>, <stats>. Defines a handler that returns out = k * 10,
+# kicks off a non-blocking call, drains the observable for one
+# message, decodes the JSON reply, and prints the result. Also
+# spot-checks <list> and <stats> output.
+
+include tests/til/harness.til
+
+# Bound the test on a 2s wall-clock so a regression doesn't hang.
+2.0 pipeline-wait-timeout!
+
+# Define + register the handler. Single-line s| literal — multi-line
+# s| isn't supported by the parser.
+s| : svc-mul-handler s" k" map-get 10 * map-new swap s" out" swap map-set s" " swap <reply> ; | <evaluate>
+s" svc-mul-handler" <'> drop  # consume conditional-return flag
+s" svc.mul" swap <register>
+." HANDLE " . cr
+
+# A callback for obs-subscribe to print the decoded reply's "out" key.
+# obs-subscribe iterates messages until the source completes or the
+# pipeline-wait-timeout deadline elapses.
+: print-out  s" payload" map-get  json-parse  json->map  s" out" map-get  ." OUT " . cr ;
+
+# Build args { "k": 5 } and fire <call-async>.
+map-new s" k" 5 map-set
+s" svc.mul" swap <call-async>
+." REQID " swap . cr   # ( reply-obs request-id ) → print + drop request-id, leave obs
+
+# Drain one message via the standard obs-* surface.
+1 obs-take ' print-out obs-subscribe
+
+# <list> should contain svc.mul. array-length consumes the array.
+<list>  ." LIST-LEN " array-length . cr
+
+# <stats> should report total_handled = 1 after the call ran.
+# map-get consumes the map and pushes the value; . consumes it.
+s" svc.mul" <stats>  s" total_handled" map-get  ." HANDLED " . cr
+
+# <detach> the service, verify the flag flipped via <stats>.
+s" svc.mul" <stats>  s" handle" map-get  <detach>
+s" svc.mul" <stats>  s" detached" map-get  ." DETACHED " . cr
+
+# Cleanup. <stats> still reports it (detached doesn't unregister).
+s" svc.mul" <stats>  s" handle" map-get  <unregister>
+
+# Restore default deadline.
+30.0 pipeline-wait-timeout!
+." DONE" cr

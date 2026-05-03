@@ -699,6 +699,58 @@ s" pipeline-wait-timeout!" s" stack-effect" s" text" s" ( seconds-f -- )" meta! 
 s" pipeline-wait-timeout!" s" category" s" text" s" observables" meta! drop
 s" pipeline-wait-timeout!" s" prerequisites" s" text" s| Process-global; takes effect for loops that begin after the call. Bounds idle waits in obs-subscribe and channel-subscription drains so a hung subscription cannot exhaust the per-interpret execution budget.| meta! drop
 
+# --- Cross-session Service Manager — Phase 3 of 20260502G ---
+
+s" <evaluate>" s" description" s" text" s" Compile source against the services-bundle dictionary (shared across sessions). Definitions land in the cross-session dict, not the caller's." meta! drop
+s" <evaluate>" s" stack-effect" s" text" s" ( source-str -- )" meta! drop
+s" <evaluate>" s" category" s" text" s" services" meta! drop
+s" <evaluate>" s" prerequisites" s" text" s| Role: services_enabled must be true. Tainted strings additionally require evaluate_tainted. Compiles into the server-wide services-bundle whose dict is visible to every session via <'>.| meta! drop
+
+s" <'>" s" description" s" text" s" Look up word-name in the services-bundle dictionary. Conditional-return: success pushes (xt, true); miss pushes (false)." meta! drop
+s" <'>" s" stack-effect" s" text" s" ( word-name-str -- xt true | false )" meta! drop
+s" <'>" s" category" s" text" s" services" meta! drop
+s" <'>" s" prerequisites" s" text" s| Role: services_enabled must be true. Pairs with <evaluate> for compile-then-locate; on success the returned xt can be passed to <register> or executed directly via execute (subject to caller's permissions).| meta! drop
+
+s" <register>" s" description" s" text" s" Register handler-xt as the cross-session implementation of `name`. Captures caller's session_id + permissions snapshot. Returns integer handle." meta! drop
+s" <register>" s" stack-effect" s" text" s" ( name-str xt -- handle )" meta! drop
+s" <register>" s" category" s" text" s" services" meta! drop
+s" <register>" s" prerequisites" s" text" s| Role: services_enabled AND services_register. xt must come from the services-bundle dict (use <evaluate> + <'>) so the handler is visible to the manager's drain thread.| meta! drop
+
+s" <unregister>" s" description" s" text" s" Remove a registration by handle. The caller must be the original registrant (matching session_id) or carry services_admin." meta! drop
+s" <unregister>" s" stack-effect" s" text" s" ( handle -- )" meta! drop
+s" <unregister>" s" category" s" text" s" services" meta! drop
+s" <unregister>" s" prerequisites" s" text" s| Role: services_enabled. Routes installed by the handler under RouteOwner::Service are torn down via the Phase 2 cleanup cascade as part of unregister.| meta! drop
+
+s" <call>" s" description" s" text" s" Synchronous cross-session service call. Subscribes to a per-call reply channel, publishes the request, drains one reply, returns the result map. On timeout or error the result map carries an `error` key." meta! drop
+s" <call>" s" stack-effect" s" text" s" ( name-str args-map -- result-map )" meta! drop
+s" <call>" s" category" s" text" s" services" meta! drop
+s" <call>" s" prerequisites" s" text" s| Role: services_enabled AND a services_call_grants entry whose pattern matches `name`. The reply drain honors pipeline-wait-timeout! (process-global). The args/result maps are JSON-serialized for transport.| meta! drop
+
+s" <reply>" s" description" s" text" s" Called from inside a service handler. Publishes the result map onto the current request's reply channel (looked up via thread-local). v1 ignores request-id but warns if non-empty and doesn't match." meta! drop
+s" <reply>" s" stack-effect" s" text" s" ( request-id-str result-map -- )" meta! drop
+s" <reply>" s" category" s" text" s" services" meta! drop
+s" <reply>" s" prerequisites" s" text" s| Role: services_enabled. Only valid inside a handler invoked via <call>; outside a handler it errors. Pass the empty string for request-id in v1 (forward-compat slot for out-of-order replies).| meta! drop
+
+s" <call-async>" s" description" s" text" s" Non-blocking service call. Subscribes to the per-call reply channel, publishes the request, and returns the request-id and a HeapObservable. On publish-rejected returns (request-id, false) instead." meta! drop
+s" <call-async>" s" stack-effect" s" text" s" ( name-str args-map -- request-id-str reply-obs )" meta! drop
+s" <call-async>" s" category" s" text" s" services" meta! drop
+s" <call-async>" s" prerequisites" s" text" s| Role: services_enabled AND a services_call_grants entry whose pattern matches `name`. Drain the returned observable via the standard obs-* surface; each emitted message is a HeapMap with a `payload` key holding the JSON-encoded result map.| meta! drop
+
+s" <detach>" s" description" s" text" s" Mark the service as outliving its registrant's session. Subsequent session destruction will skip the cascade unregister for this entry." meta! drop
+s" <detach>" s" stack-effect" s" text" s" ( handle -- )" meta! drop
+s" <detach>" s" category" s" text" s" services" meta! drop
+s" <detach>" s" prerequisites" s" text" s| Role: services_enabled AND (caller is the registrant OR services_admin). v1 limit (502F section 10): detached services keep their handler_xt and the services-bundle stays alive; owner_session_id stays in the entry as historical metadata.| meta! drop
+
+s" <list>" s" description" s" text" s" Return an array of per-service stat maps. Each element has keys {handle, name, owner_session_id, detached, in_flight, total_handled, total_failed, created_at_us}." meta! drop
+s" <list>" s" stack-effect" s" text" s" ( -- array-of-maps )" meta! drop
+s" <list>" s" category" s" text" s" services" meta! drop
+s" <list>" s" prerequisites" s" text" s| Role: services_enabled (any session may list in v1). Snapshot under services_mu_; entries that race with unregister are dropped silently.| meta! drop
+
+s" <stats>" s" description" s" text" s| Return a single service's stat map (same shape as <list>'s elements). On miss returns {error: "not-found", name: <name>}.| meta! drop
+s" <stats>" s" stack-effect" s" text" s" ( name-str -- map )" meta! drop
+s" <stats>" s" category" s" text" s" services" meta! drop
+s" <stats>" s" prerequisites" s" text" s| Role: services_enabled. Counters are atomic snapshots; in_flight reflects the moment the lock is taken.| meta! drop
+
 s" evolve-sub" s" description" s" text" s" MCE: mutate sub-concept but evaluate chain word for fitness" meta! drop
 s" evolve-sub" s" stack-effect" s" text" s" ( sub-str chain-str -- n )" meta! drop
 s" evolve-sub" s" category" s" text" s" evolution" meta! drop

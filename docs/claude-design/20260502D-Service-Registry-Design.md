@@ -1,7 +1,8 @@
 # Service Registry — Design (Layer-B-from-scratch)
 
 **Date:** 2026-05-02
-**Status:** Active design. Replaces the Layer B sketch in `20260426B` §5; written under the constraint "design as if Layer A doesn't exist; identify the internal facilities at the end."
+**Status:** **SUPERSEDED 2026-05-02** by `20260502F-Service-Manager-Design.md`. This V1 design assumed each service had its own worker thread + `ExecutionContext` aliasing the registrant's session state, and that replies routed through `std::promise` for hot-path latency. User dialog corrected the design: services are server-wide entities (not session tenants), the manager owns ONE drain thread + ONE `ExecutionContext`, registrants compile handler source into a shared services-dictionary, and replies route through Manifold subscriptions. See `502F` for the canonical design. The §8 channel-cleanup work and §11 F5 RouteOwnership cascade carry forward unchanged (already shipped in Phase 2 v2.16.2).
+**Original status:** Active design. Replaces the Layer B sketch in `20260426B` §5; written under the constraint "design as if Layer A doesn't exist; identify the internal facilities at the end."
 **Audience:** ETIL server / Manifold authors / future me
 **Related:**
 - `20260502C-Cross-Session-Services-Design-Rethink.md` (the rethink that retired the 3-phase plan and forwarded here)

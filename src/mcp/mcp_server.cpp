@@ -10,6 +10,9 @@
 #include "etil/core/version.hpp"
 #include "etil/manifold/message.hpp"
 #include "etil/manifold/service.hpp"
+#ifdef ETIL_SERVICES_ENABLED
+#include "etil/services/service_manager.hpp"
+#endif
 
 #include "etil/mcp/http_transport.hpp"
 
@@ -81,6 +84,13 @@ McpServer::McpServer() {
     // worker-thread sinks that publish onto this channel.
     sse_spec.delivery_mode = etil::manifold::DeliveryMode::Inline;
     sse_out_route_handle_ = channels_->add_route(std::move(sse_spec));
+
+    // Cross-session Service Manager (Phase 3+ of 20260502G). Bootstrap
+    // the services-bundle after channels_ so the manager can use the
+    // channel service for Phase 4's wildcard subscription.
+#ifdef ETIL_SERVICES_ENABLED
+    services_ = std::make_unique<etil::services::ServiceManager>(channels_.get());
+#endif
 
     init_auth();
     init_database();

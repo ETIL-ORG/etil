@@ -983,7 +983,16 @@ TEST_F(PrimitivesTest, WordsNoDictionary) {
 TEST_F(PrimitivesTest, RegisterPrimitives) {
     Dictionary dict;
     register_primitives(dict);
-    EXPECT_EQ(dict.concept_count(), 397u);  // +1 for pipeline-wait-timeout!
+    // 397 baseline + 10 for the Service Manager TIL surface
+    // (Phase 3: <evaluate>, <'>;
+    //  Phase 5: <register>, <unregister>, <call>, <reply>;
+    //  Phase 6: <call-async>, <detach>, <list>, <stats>).
+    // All gated on ETIL_SERVICES_ENABLED; OFF path stays at 397.
+#ifdef ETIL_SERVICES_ENABLED
+    EXPECT_EQ(dict.concept_count(), 407u);
+#else
+    EXPECT_EQ(dict.concept_count(), 397u);
+#endif
     // Arithmetic
     EXPECT_TRUE(dict.lookup("+").has_value());
     EXPECT_TRUE(dict.lookup("-").has_value());

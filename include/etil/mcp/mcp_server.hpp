@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace etil::manifold { class ChannelService; }
+namespace etil::services { class ServiceManager; }
 
 namespace etil::db { class MongoClient; }
 namespace etil::aaa {
@@ -222,6 +223,13 @@ public:
     /// to observe the outbound traffic.
     etil::manifold::ChannelService* channels() { return channels_.get(); }
 
+    /// Access the cross-session Service Manager (Phase 3 of 20260502G).
+    /// Returns nullptr when ETIL_SERVICES_ENABLED is undefined at build
+    /// time. Tool handlers attach this to per-call ExecutionContexts so
+    /// the <evaluate>/<'>/etc TIL primitives can reach the
+    /// services-bundle.
+    etil::services::ServiceManager* services() { return services_.get(); }
+
     /// Bridge method for the Manifold SSE sink (§17 Phase A). Builds
     /// and sends a `notifications/message` over the active transport.
     /// Also exposed as a legacy API for code that still calls it
@@ -377,6 +385,13 @@ private:
     // with a sink that bridges to transport_->send via emit_notification.
     std::shared_ptr<etil::manifold::ChannelService> channels_;
     etil::manifold::RouteHandle sse_out_route_handle_;
+
+    // Cross-session Service Manager (Phase 3+ of 20260502G). Owns the
+    // services-bundle (Dictionary + Interpreter + Selection + Evolution)
+    // shared across all sessions for cross-session service definitions.
+    // Constructed after channels_ so it can hold a non-owning
+    // ChannelService ref for Phase 4's wildcard subscription.
+    std::unique_ptr<etil::services::ServiceManager> services_;
 
     // Registries (shared across all sessions)
     std::vector<ToolDef> tools_;

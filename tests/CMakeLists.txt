@@ -25,6 +25,10 @@ add_executable(etil_tests
     unit/test_manifold_loop_registry.cpp
     unit/test_manifold_loop_til.cpp
     unit/test_manifold_loop_til_file.cpp
+    unit/test_route_ownership.cpp
+    unit/test_service_evaluate.cpp
+    unit/test_service_manager_core.cpp
+    unit/test_service_til.cpp
     unit/test_execution_context_channels.cpp
     unit/test_word_impl.cpp
     unit/test_dictionary.cpp
@@ -327,6 +331,34 @@ target_link_libraries(etil_http_tests
 
 etil_add_link_map(etil_http_tests)
 gtest_discover_tests(etil_http_tests)
+
+# Phase 7 (v2.16.8) of 20260502G — Service Manager + Manifold
+# benchmarks. Built unconditionally when ETIL_BUILD_SERVICES is ON
+# (default); skipped on WASM. Not auto-registered as a ctest entry —
+# benchmarks run on demand via `bin/etil_service_bench` /
+# `bin/etil_manifold_bench`. The numerical merge gates are checked
+# manually as part of the Phase 7 close-out, not by CI.
+if(ETIL_BUILD_SERVICES AND NOT ETIL_WASM_TARGET)
+    add_executable(etil_service_bench
+        benchmark/service_rpc_latency.cpp
+    )
+    target_link_libraries(etil_service_bench
+        PRIVATE
+            etil
+            benchmark::benchmark
+    )
+    etil_add_link_map(etil_service_bench)
+
+    add_executable(etil_manifold_bench
+        benchmark/manifold_throughput.cpp
+    )
+    target_link_libraries(etil_manifold_bench
+        PRIVATE
+            etil
+            benchmark::benchmark
+    )
+    etil_add_link_map(etil_manifold_bench)
+endif()
 
 # TIL integration tests (bash scripts that run .til files through the REPL)
 file(GLOB_RECURSE TIL_TEST_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/til/test_*.sh")

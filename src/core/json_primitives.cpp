@@ -20,6 +20,12 @@ namespace etil::core {
 /// Maximum JSON array/object size for conversion to ETIL collections.
 constexpr size_t MAX_JSON_COLLECTION_SIZE = 100000;
 
+// Public bridges (declarations in etil/core/json_primitives.hpp).
+// Defined out-of-anonymous-namespace so service_primitives and other
+// consumers can link to them.
+HeapMap*       json_to_heap_map(const nlohmann::json& j);
+nlohmann::json heap_map_to_json(const HeapMap& map);
+
 namespace {
 
 // Convert a nlohmann::json leaf/node to an ETIL Value and push it.
@@ -60,8 +66,9 @@ void json_value_to_stack(ExecutionContext& ctx, const nlohmann::json& j) {
     }
 }
 
-// Recursively convert JSON object to HeapMap
-HeapMap* json_to_heap_map(const nlohmann::json& j);
+// Recursively convert JSON object to HeapMap (forward decl — exported
+// via etil/core/json_primitives.hpp; definition below the anonymous
+// namespace's helpers).
 HeapArray* json_to_heap_array(const nlohmann::json& j);
 
 Value json_to_etil_value(const nlohmann::json& j) {
@@ -91,13 +98,6 @@ Value json_to_etil_value(const nlohmann::json& j) {
     }
 }
 
-HeapMap* json_to_heap_map(const nlohmann::json& j) {
-    auto* m = new HeapMap();
-    for (auto it = j.begin(); it != j.end(); ++it) {
-        m->set(it.key(), json_to_etil_value(it.value()));
-    }
-    return m;
-}
 
 HeapArray* json_to_heap_array(const nlohmann::json& j) {
     auto* a = new HeapArray();
@@ -107,8 +107,9 @@ HeapArray* json_to_heap_array(const nlohmann::json& j) {
     return a;
 }
 
-// Recursively convert HeapMap to JSON object
-nlohmann::json heap_map_to_json(const HeapMap& map);
+// Recursively convert HeapMap to JSON object — public version is
+// defined below the anonymous namespace; this forward decl lets the
+// anonymous-namespace helpers call it.
 nlohmann::json heap_array_to_json(const HeapArray& arr);
 
 nlohmann::json etil_value_to_json(const Value& v) {
@@ -151,14 +152,6 @@ nlohmann::json etil_value_to_json(const Value& v) {
     }
 }
 
-nlohmann::json heap_map_to_json(const HeapMap& map) {
-    nlohmann::json obj = nlohmann::json::object();
-    for (const auto& [key, val] : map.entries()) {
-        obj[key] = etil_value_to_json(val);
-    }
-    return obj;
-}
-
 nlohmann::json heap_array_to_json(const HeapArray& arr) {
     nlohmann::json ja = nlohmann::json::array();
     for (size_t i = 0; i < arr.length(); ++i) {
@@ -172,6 +165,24 @@ nlohmann::json heap_array_to_json(const HeapArray& arr) {
 }
 
 } // anonymous namespace
+
+// --- Public bridges (declared in etil/core/json_primitives.hpp) ---
+
+HeapMap* json_to_heap_map(const nlohmann::json& j) {
+    auto* m = new HeapMap();
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        m->set(it.key(), json_to_etil_value(it.value()));
+    }
+    return m;
+}
+
+nlohmann::json heap_map_to_json(const HeapMap& map) {
+    nlohmann::json obj = nlohmann::json::object();
+    for (const auto& [key, val] : map.entries()) {
+        obj[key] = etil_value_to_json(val);
+    }
+    return obj;
+}
 
 // json-parse ( string -- json )
 bool prim_json_parse(ExecutionContext& ctx) {

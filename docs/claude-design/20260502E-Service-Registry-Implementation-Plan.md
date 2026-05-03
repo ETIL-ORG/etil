@@ -1,7 +1,8 @@
 # Service Registry — Implementation Plan
 
 **Date:** 2026-05-02
-**Status:** Active. Implements the design in `20260502D` (Service Registry from-scratch + folded-in A4 channel cleanup).
+**Status:** **SUPERSEDED 2026-05-02** by the design shift in `20260502F-Service-Manager-Design.md`. Phases 1+2 from this plan WERE implemented (v2.16.0 minor bump; v2.16.1 moodycamel dep; v2.16.2 RolePermissions services_* + RouteSpec RouteOwnership + reverse indices) — Phase 2 carries forward unchanged into the new design; Phase 1 (moodycamel) is no longer load-bearing under the V2 design (`502F` §13). Phases 3-7 are NOT being implemented as written here; the new implementation plan will be `20260502G-Service-Manager-Implementation-Plan.md` (forthcoming after `502F` is reviewed).
+**Original status:** Active. Implements the design in `20260502D` (Service Registry from-scratch + folded-in A4 channel cleanup).
 **Audience:** ETIL server / Manifold authors / future me (executor of this plan)
 **Related:**
 - `20260502D-Service-Registry-Design.md` (the design this plan executes)
