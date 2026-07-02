@@ -80,6 +80,13 @@ struct ServiceEntry {
     ServiceEntry() = default;
     ServiceEntry(const ServiceEntry&) = delete;
     ServiceEntry& operator=(const ServiceEntry&) = delete;
+
+    /// Releases the handler_xt ref taken at register time. Defined in the
+    /// .cpp because WordImpl is incomplete here. Owning the ref through the
+    /// entry's lifetime (rather than releasing eagerly in unregister) is
+    /// what makes the shared_ptr-held-across-dispatch fix for SM1 safe: an
+    /// in-flight dispatch keeps the entry — and therefore the xt — alive.
+    ~ServiceEntry();
 };
 
 /// Decoded service-call request — what the drain thread builds from
@@ -265,7 +272,7 @@ private:
     // briefly to copy entry refs out, then drops it before taking
     // bundle_mu_ for the actual invocation.
     mutable std::mutex services_mu_;
-    absl::flat_hash_map<std::string, std::unique_ptr<ServiceEntry>>
+    absl::flat_hash_map<std::string, std::shared_ptr<ServiceEntry>>
         services_;  // guarded by services_mu_
     absl::flat_hash_map<ServiceHandle, std::string>
         handle_to_name_;  // guarded by services_mu_

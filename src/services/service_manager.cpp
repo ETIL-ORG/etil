@@ -81,12 +81,60 @@ constexpr const char* kAuditMalformed   = "etil.aaa.audit.service.malformed-requ
 constexpr const char* kAuditUnknown     = "etil.aaa.audit.service.unknown";
 constexpr const char* kAuditCycle       = "etil.aaa.audit.service.cycle-detected";
 
+// Strict service-name allowlist (SM9). Names are concatenated into
+// channel patterns (etil.service.<name>.req / .reply.<id>), so an
+// unvalidated name could inject wildcards (name="**") or collide with the
+// reserved req/reply segments, or masquerade as a system channel. Allow
+// only lowercase alnum plus '.', '_', '-'; bounded length; no wildcards;
+// no empty/leading/trailing/double dots; no reserved segment or prefix.
+constexpr size_t kMaxServiceNameLen = 128;
+constexpr size_t kMaxServices = 4096;  // global registration cap (SM8)
+
+// Handler execution bounds (SM4). Generous enough for real handler work,
+// tight enough that a runaway can't wedge the shared bundle indefinitely.
+constexpr uint64_t kHandlerInstructionBudget = 500'000'000ULL;
+constexpr size_t   kHandlerMaxCallDepth      = 1000;
+constexpr double   kHandlerTimeoutSeconds    = 10.0;
+
+bool is_valid_service_name(const std::string& name) {
+    if (name.empty() || name.size() > kMaxServiceNameLen) return false;
+    for (char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) return false;  // rejects '*', whitespace, path separators, etc.
+    }
+    if (name.front() == '.' || name.back() == '.') return false;
+    if (name.find("..") != std::string::npos) return false;
+    // Split on '.' and reject reserved segments / prefixes.
+    size_t pos = 0;
+    bool first = true;
+    while (pos <= name.size()) {
+        size_t dot = name.find('.', pos);
+        if (dot == std::string::npos) dot = name.size();
+        std::string seg = name.substr(pos, dot - pos);
+        if (seg == "req" || seg == "reply") return false;
+        if (first && (seg == "system" || seg == "etil")) return false;
+        first = false;
+        if (dot == name.size()) break;
+        pos = dot + 1;
+    }
+    return true;
+}
+
 constexpr const char* kTagRequestId      = "service-request-id";
 constexpr const char* kTagReplyChannel   = "service-reply-channel";
 constexpr const char* kTagCallerSession  = "service-caller-session";
 constexpr const char* kTagCallChain      = "service-call-chain";
 
 } // namespace
+
+ServiceEntry::~ServiceEntry() {
+    if (handler_xt) {
+        handler_xt->release();
+        handler_xt = nullptr;
+    }
+}
 
 const ServiceRequest* ServiceManager::current_request() {
     return tl_current_request;
@@ -122,16 +170,10 @@ ServiceManager::ServiceManager(etil::manifold::ChannelService* channels,
 ServiceManager::~ServiceManager() {
     stop_drain_thread();
 
-    // Release every handler xt's add_ref taken at register time. Done
-    // under services_mu_ so a concurrent (in theory — drain is joined)
-    // accessor sees a consistent state.
+    // Each ServiceEntry releases its own handler_xt ref in ~ServiceEntry,
+    // so clearing the maps (dropping the last shared_ptr to each entry) is
+    // all that's needed. The drain thread is already joined.
     std::lock_guard<std::mutex> lock(services_mu_);
-    for (auto& [name, entry] : services_) {
-        if (entry && entry->handler_xt) {
-            entry->handler_xt->release();
-            entry->handler_xt = nullptr;
-        }
-    }
     services_.clear();
     handle_to_name_.clear();
 }
@@ -152,13 +194,19 @@ ServiceHandle ServiceManager::register_handler(
     std::string owner_session_id,
     const etil::mcp::RolePermissions* owner_perms) {
 
-    if (name.empty() || !xt) return 0;
+    if (!xt) return 0;
+    if (!is_valid_service_name(name)) return 0;  // SM9
 
-    auto entry = std::make_unique<ServiceEntry>();
+    auto entry = std::make_shared<ServiceEntry>();
     entry->handle = next_handle_.fetch_add(1, std::memory_order_relaxed);
     entry->name = name;
     entry->owner_session_id = std::move(owner_session_id);
     entry->handler_xt = xt;
+    // The entry owns exactly one ref for its whole lifetime; ~ServiceEntry
+    // releases it. Take the ref here at construction (not after the
+    // duplicate/cap checks) so an entry we build but never insert releases
+    // cleanly on scope exit instead of over-releasing a ref it never took.
+    xt->add_ref();
     entry->created_at_us = now_us();
     if (owner_perms) {
         entry->owner_permissions = *owner_perms;
@@ -175,8 +223,10 @@ ServiceHandle ServiceManager::register_handler(
     std::string sid_for_audit  = entry->owner_session_id;
     {
         std::lock_guard<std::mutex> lock(services_mu_);
+        // Global registration cap (SM8): bound shared-registry growth so a
+        // services_register loop can't exhaust memory across sessions.
+        if (services_.size() >= kMaxServices) return 0;
         if (services_.contains(name)) return 0;  // duplicate
-        xt->add_ref();
         handle_to_name_[handle] = name;
         services_[std::move(name)] = std::move(entry);
     }
@@ -196,10 +246,10 @@ bool ServiceManager::unregister_handler(ServiceHandle handle) {
 
         auto sit = services_.find(name);
         if (sit == services_.end()) return false;  // shouldn't happen
-        if (sit->second && sit->second->handler_xt) {
-            sit->second->handler_xt->release();
-            sit->second->handler_xt = nullptr;
-        }
+        // Just drop the registry's shared_ptr. If a dispatch is in flight
+        // it holds its own shared_ptr copy, so the entry (and its xt ref,
+        // released by ~ServiceEntry) stays alive until that dispatch
+        // returns — this is the SM1 use-after-free fix.
         services_.erase(sit);
     }
 
@@ -354,11 +404,11 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
         }
     }
 
-    // Look up the entry; copy out what invoke_handler needs by value
-    // (handler_xt as raw pointer, perms by value, session_id by value).
-    // This way bundle_mu_ doesn't have to be held while taking
-    // services_mu_.
-    ServiceEntry* entry_ptr = nullptr;
+    // Take a shared_ptr copy of the entry under services_mu_ and hold it
+    // across the whole invocation. A concurrent unregister/teardown only
+    // drops the registry's ref, so the entry — and the handler xt it owns
+    // — cannot be freed while we're running it (SM1).
+    std::shared_ptr<ServiceEntry> entry;
     {
         std::lock_guard<std::mutex> lock(services_mu_);
         auto it = services_.find(req.service_name);
@@ -367,10 +417,10 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
                   "request_id=" + req.request_id);
             return false;
         }
-        entry_ptr = it->second.get();
+        entry = it->second;
         // Bump in_flight under services_mu_ so unregister can't race
         // with a concurrent dispatch_one.
-        entry_ptr->in_flight.fetch_add(1, std::memory_order_relaxed);
+        entry->in_flight.fetch_add(1, std::memory_order_relaxed);
         // Optimistic total_handled bump (release ordering): we want
         // `<stats> total_handled` queried by a caller that has just
         // observed the reply to already see the increment, even on
@@ -381,13 +431,13 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
         // window where total_handled is still its prior value.
         // On handler failure (ok==false) we roll this back below
         // and bump total_failed instead.
-        entry_ptr->total_handled.fetch_add(1, std::memory_order_release);
+        entry->total_handled.fetch_add(1, std::memory_order_release);
     }
 
     bool ok = false;
     try {
         std::lock_guard<std::recursive_mutex> blk(bundle_mu_);
-        ok = invoke_handler(*entry_ptr, req);
+        ok = invoke_handler(*entry, req);
     } catch (const std::exception& e) {
         if (log()) log()->error("ServiceManager: handler '{}' threw: {}",
                                 req.service_name, e.what());
@@ -398,7 +448,7 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
         ok = false;
     }
 
-    entry_ptr->in_flight.fetch_sub(1, std::memory_order_relaxed);
+    entry->in_flight.fetch_sub(1, std::memory_order_relaxed);
     if (ok) {
         // total_handled already incremented above.
         audit(kAuditCalled, req.service_name,
@@ -406,8 +456,8 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
     } else {
         // Roll back the optimistic total_handled bump and record the
         // failure on the dedicated counter.
-        entry_ptr->total_handled.fetch_sub(1, std::memory_order_relaxed);
-        entry_ptr->total_failed.fetch_add(1, std::memory_order_relaxed);
+        entry->total_handled.fetch_sub(1, std::memory_order_relaxed);
+        entry->total_failed.fetch_add(1, std::memory_order_relaxed);
         audit(kAuditFailed, req.service_name,
               "request_id=" + req.request_id + " caller=" + req.caller_session_id);
     }
@@ -417,6 +467,27 @@ bool ServiceManager::dispatch_one(ServiceRequest req) {
 bool ServiceManager::invoke_handler(const ServiceEntry& entry,
                                     const ServiceRequest& req) {
     auto& ctx = bundle_->interp->context();
+
+    // SM4 mitigation: bound handler execution with an instruction budget
+    // and a wall-clock deadline (enforced by ExecutionContext::tick), so a
+    // compute-bound or infinite-loop handler cannot hold bundle_mu_ — and
+    // thereby block every other session's <call>/<evaluate> — forever.
+    // Applied only at the outermost handler frame; a nested inline
+    // handler-calls-handler frame inherits the outer budget/deadline so
+    // resetting it here can't disarm the parent's limit. This is a bound
+    // on runaway CPU, not full isolation: a handler that blocks in a
+    // native sleep never calls tick(). Off-lock per-service workers with a
+    // hard watchdog remain future work (502F §DoS).
+    const bool top_level_handler = (current_request() == nullptr);
+    if (top_level_handler) {
+        ctx.set_limits(kHandlerInstructionBudget, /*stack_depth=*/SIZE_MAX,
+                       kHandlerMaxCallDepth, kHandlerTimeoutSeconds);
+    }
+    struct LimitsGuard {
+        etil::core::ExecutionContext* ctx;
+        bool active;
+        ~LimitsGuard() { if (active) ctx->reset_limits(); }
+    } limits_guard{&ctx, top_level_handler};
 
     // RAII swap: capture incoming state, install owner state, restore
     // unconditionally (including on exception unwind from execute_xt).
@@ -445,6 +516,12 @@ bool ServiceManager::invoke_handler(const ServiceEntry& entry,
     // ( args-map -- ); they consume the map and ultimately publish a
     // result via <reply>. Phase 4 does not push a request-id; <reply>
     // pulls it from the thread-local current_request().
+    // Baseline stack depth BEFORE we push this handler's args. On return
+    // the drain guard unwinds only down to here, so a nested inline
+    // handler-calls-handler chain never releases the outer handler's
+    // in-progress operands (SM5).
+    const size_t stack_baseline = ctx.data_stack().size();
+
     etil::core::HeapMap* args = nullptr;
     if (const auto* str = std::any_cast<std::string>(&req.msg.payload)) {
         try {
@@ -469,19 +546,23 @@ bool ServiceManager::invoke_handler(const ServiceEntry& entry,
     struct StackDrainGuard {
         etil::core::ExecutionContext* ctx;
         const std::string* svc_name;
+        size_t baseline;
         ~StackDrainGuard() {
             auto& stk = ctx->data_stack();
-            if (stk.size() == 0) return;
+            if (stk.size() <= baseline) return;
+            size_t leftover = stk.size() - baseline;
             if (log()) {
                 log()->warn("ServiceManager: handler '{}' left {} item(s) on "
                             "the bundle stack; draining to keep state clean",
-                            *svc_name, stk.size());
+                            *svc_name, leftover);
             }
-            while (auto v = stk.pop()) {
+            while (stk.size() > baseline) {
+                auto v = stk.pop();
+                if (!v) break;
                 etil::core::value_release(*v);
             }
         }
-    } drain_guard{&ctx, &entry.name};
+    } drain_guard{&ctx, &entry.name, stack_baseline};
 
     return etil::core::execute_xt(entry.handler_xt, ctx);
 }
