@@ -23,11 +23,69 @@
 
 #include <nlohmann/json.hpp>
 
+#include <functional>
 #include <string>
 
 namespace etil::db {
 
 namespace {
+
+// Validate a Mongo filter JSON string before it reaches the driver (S22/S32).
+// Rejects: non-parseable JSON, non-object top-level (which would throw past
+// the primitive), the server-side-JS / arbitrary-expression operators
+// ($where/$function/$accumulator/$expr) at any depth, and — when
+// require_non_empty is set (delete/update) — an empty match-all filter.
+// On rejection it prints an actionable error, pushes flag=0, and returns
+// false; the caller should then `return true`.
+bool validate_filter_json(etil::core::ExecutionContext& ctx,
+                          const std::string& filter_str,
+                          const char* word_name,
+                          bool require_non_empty) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(filter_str);
+    } catch (const nlohmann::json::parse_error& e) {
+        ctx.err() << "Error: " << word_name
+                  << ": invalid filter JSON: " << e.what() << "\n";
+        ctx.data_stack().push(etil::core::Value(false));
+        return false;
+    }
+    if (!j.is_object()) {
+        ctx.err() << "Error: " << word_name
+                  << ": filter must be a JSON object\n";
+        ctx.data_stack().push(etil::core::Value(false));
+        return false;
+    }
+    if (require_non_empty && j.empty()) {
+        ctx.err() << "Error: " << word_name
+                  << ": refusing an empty filter (matches every document)\n"
+                     "  Fix: supply a specific filter, e.g. {\"_id\": ...}\n";
+        ctx.data_stack().push(etil::core::Value(false));
+        return false;
+    }
+    std::function<bool(const nlohmann::json&)> scan =
+        [&](const nlohmann::json& n) -> bool {
+        if (n.is_object()) {
+            for (auto it = n.begin(); it != n.end(); ++it) {
+                const std::string& k = it.key();
+                if (k == "$where" || k == "$function" ||
+                    k == "$accumulator" || k == "$expr") return false;
+                if (!scan(it.value())) return false;
+            }
+        } else if (n.is_array()) {
+            for (const auto& e : n) if (!scan(e)) return false;
+        }
+        return true;
+    };
+    if (!scan(j)) {
+        ctx.err() << "Error: " << word_name
+                  << ": filter contains a disallowed operator "
+                     "($where/$function/$accumulator/$expr)\n";
+        ctx.data_stack().push(etil::core::Value(false));
+        return false;
+    }
+    return true;
+}
 
 
 /// Check mongo_access permission.  Returns false and pushes flag=0 if denied.
@@ -356,6 +414,8 @@ static bool prim_mongo_find(etil::core::ExecutionContext& ctx) {
     auto* client = check_mongo_client(ctx);
     if (!client) return true;
 
+    if (!validate_filter_json(ctx, *filter_str, "mongo-find", false)) return true;
+
     ctx.mongo_client_state()->record_query();
 
     auto filter_doc = bsoncxx::from_json(*filter_str);
@@ -392,6 +452,8 @@ static bool prim_mongo_count(etil::core::ExecutionContext& ctx) {
     if (!check_mongo_permission(ctx)) return true;
     auto* client = check_mongo_client(ctx);
     if (!client) return true;
+
+    if (!validate_filter_json(ctx, *filter_str, "mongo-count", false)) return true;
 
     ctx.mongo_client_state()->record_query();
 
@@ -463,6 +525,8 @@ static bool prim_mongo_update(etil::core::ExecutionContext& ctx) {
     auto* client = check_mongo_client(ctx);
     if (!client) return true;
 
+    if (!validate_filter_json(ctx, *filter_str, "mongo-update", true)) return true;
+
     ctx.mongo_client_state()->record_query();
 
     auto filter_doc = bsoncxx::from_json(*filter_str);
@@ -498,6 +562,8 @@ static bool prim_mongo_delete(etil::core::ExecutionContext& ctx) {
     if (!check_mongo_permission(ctx)) return true;
     auto* client = check_mongo_client(ctx);
     if (!client) return true;
+
+    if (!validate_filter_json(ctx, *filter_str, "mongo-delete", true)) return true;
 
     ctx.mongo_client_state()->record_query();
 

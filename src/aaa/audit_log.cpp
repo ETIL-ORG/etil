@@ -14,6 +14,8 @@
 #include <mongocxx/exception/exception.hpp>
 #include <mongocxx/options/index.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 
 namespace etil::aaa {
@@ -61,39 +63,42 @@ void AuditLog::log_event(const std::string& event,
     }
 }
 
+// The details helpers below build JSON with nlohmann (which escapes every
+// value) instead of raw string concatenation. Concatenation let an
+// attacker-controlled field such as a tool name like
+// foo","role":"admin","x":" inject or override audit fields (S10).
+
 void AuditLog::log_permission_denied(const std::string& email,
                                       const std::string& tool,
                                       const std::string& role) {
-    log_event("permission_denied", email,
-              R"({"tool":")" + tool + R"(","role":")" + role + "\"}");
+    nlohmann::json d = {{"tool", tool}, {"role", role}};
+    log_event("permission_denied", email, d.dump());
 }
 
 void AuditLog::log_session_create(const std::string& email,
                                    const std::string& session_id,
                                    const std::string& role) {
-    log_event("session_create", email,
-              R"({"session_id":")" + session_id +
-              R"(","role":")" + role + "\"}");
+    nlohmann::json d = {{"session_id", session_id}, {"role", role}};
+    log_event("session_create", email, d.dump());
 }
 
 void AuditLog::log_session_destroy(const std::string& email,
                                     const std::string& session_id) {
-    log_event("session_destroy", email,
-              R"({"session_id":")" + session_id + "\"}");
+    nlohmann::json d = {{"session_id", session_id}};
+    log_event("session_destroy", email, d.dump());
 }
 
 void AuditLog::log_login(const std::string& email,
                           const std::string& provider,
                           const std::string& method) {
-    log_event("login", email,
-              R"({"provider":")" + provider +
-              R"(","method":")" + method + "\"}");
+    nlohmann::json d = {{"provider", provider}, {"method", method}};
+    log_event("login", email, d.dump());
 }
 
 void AuditLog::log_user_created(const std::string& email,
                                  const std::string& provider) {
-    log_event("user_created", email,
-              R"({"provider":")" + provider + "\"}");
+    nlohmann::json d = {{"provider", provider}};
+    log_event("user_created", email, d.dump());
 }
 
 void AuditLog::ensure_indexes() {

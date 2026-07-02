@@ -128,6 +128,17 @@ bool prim_read_file(ExecutionContext& ctx) {
 
     size_t file_size = static_cast<size_t>(st.st_size);
 
+    // Reject oversized files before allocating (S21). A multi-GB st_size
+    // would otherwise force one huge allocation (bad_alloc → terminate) and
+    // the later unsigned-int cast on the read length truncates past 4 GB.
+    constexpr size_t MAX_READ_FILE_SIZE = 256u * 1024 * 1024;  // 256 MiB
+    if (file_size > MAX_READ_FILE_SIZE) {
+        ctx.err() << "Error: read-file: file too large (" << file_size
+                  << " bytes; max " << MAX_READ_FILE_SIZE << ")\n";
+        ctx.data_stack().push(Value(false));
+        return true;
+    }
+
     // Step 2: open
     FsRequest open_req;
     uv_fs_open(uv->loop(), &open_req.req, fs_path.c_str(),

@@ -13,9 +13,25 @@
 #include "etil/core/word_impl.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace etil::core {
+
+namespace {
+// Total-order float comparison for array-sort. Raw `<` is NOT a strict
+// weak ordering when a NaN is present (every comparison is false), which
+// is undefined behavior for std::sort and can drive libstdc++'s introsort
+// off the end of the buffer → heap corruption (S6). Here all NaNs compare
+// equal and sort after every non-NaN value, giving std::sort a valid
+// strict weak ordering.
+inline bool total_float_less(double x, double y) {
+    const bool xn = std::isnan(x);
+    const bool yn = std::isnan(y);
+    if (xn || yn) return !xn && yn;  // number < NaN; NaN not-less-than anything
+    return x < y;
+}
+} // namespace
 
 // array-new ( -- arr )
 bool prim_array_new(ExecutionContext& ctx) {
@@ -167,7 +183,7 @@ bool prim_array_sort(ExecutionContext& ctx) {
         if (a.type == b.type) {
             switch (a.type) {
             case Value::Type::Integer: return a.as_int < b.as_int;
-            case Value::Type::Float:   return a.as_float < b.as_float;
+            case Value::Type::Float:   return total_float_less(a.as_float, b.as_float);
             case Value::Type::Boolean: return !a.as_bool() && b.as_bool();
             case Value::Type::String:
                 if (a.as_ptr && b.as_ptr)
@@ -182,7 +198,7 @@ bool prim_array_sort(ExecutionContext& ctx) {
             (b.type == Value::Type::Integer || b.type == Value::Type::Float)) {
             double da = (a.type == Value::Type::Integer) ? static_cast<double>(a.as_int) : a.as_float;
             double db = (b.type == Value::Type::Integer) ? static_cast<double>(b.as_int) : b.as_float;
-            return da < db;
+            return total_float_less(da, db);
         }
         // Type ordering: Integer(0) < Float(1) < Boolean(2) < String(3) < others
         return static_cast<int>(a.type) < static_cast<int>(b.type);

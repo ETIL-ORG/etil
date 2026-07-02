@@ -84,6 +84,7 @@ struct Session {
     void grant_all_services(const std::string& call_pattern = "**") {
         perms.services_enabled  = true;
         perms.services_register = true;
+        perms.services_detach   = true;
         etil::mcp::ServiceGrant g;
         g.pattern = call_pattern;
         g.effect = etil::mcp::ServiceGrant::Effect::Allow;
@@ -479,6 +480,9 @@ TEST_F(ServiceTilTest, DetachRejectsNonOwner) {
     A.grant_all_services();
     B.perms.services_enabled = true;
     B.perms.services_admin = false;
+    // B holds the detach capability but is not the owner, so the request
+    // must be rejected by the owner check (not the capability gate).
+    B.perms.services_detach = true;
 
     auto* xt = define_in_services(": svc-d2 drop ;", "svc-d2", A);
     A.push_str("svc.d2");

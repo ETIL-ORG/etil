@@ -17,7 +17,18 @@ inline bool execute_xt(WordImpl* impl, ExecutionContext& ctx) {
     if (impl->native_code()) {
         return impl->native_code()(ctx);
     } else if (impl->bytecode()) {
-        return execute_compiled(*impl->bytecode(), ctx);
+        // Combinators (array-each/map/filter/reduce, mat-apply, service
+        // handlers) reach user words through here without going via the
+        // Call handler, so they must account for call depth too — otherwise
+        // a word that recurses through a combinator bypasses the recursion
+        // guard and overflows the native stack (S17).
+        if (!ctx.enter_call()) {
+            ctx.err() << "Error: maximum call depth exceeded\n";
+            return false;
+        }
+        bool ok = execute_compiled(*impl->bytecode(), ctx);
+        ctx.exit_call();
+        return ok;
     }
     return false;
 }

@@ -14,6 +14,7 @@
 #include "etil/core/json_primitives.hpp"
 #include "etil/core/logging.hpp"
 #include "etil/core/pipeline_wait.hpp"
+#include "etil/core/secure_random.hpp"
 #include "etil/core/value_helpers.hpp"
 #include "etil/core/word_impl.hpp"
 #include "etil/manifold/channel_name.hpp"
@@ -48,6 +49,31 @@ bool require_services_enabled(etil::core::ExecutionContext& ctx,
     return false;
 }
 
+// services_register gate — for the words that read/write the shared
+// cross-session services dictionary (<evaluate>, <'>). Without it, a
+// session holding only services_enabled could define/redefine words in
+// the process-wide dict visible to every other session's handlers, or
+// extract any word's xt (N2). Standalone (null perms) is permitted.
+bool require_services_register(etil::core::ExecutionContext& ctx,
+                               const char* word_name) {
+    auto* perms = ctx.permissions();
+    if (!perms) return true;  // standalone
+    if (!perms->services_enabled) {
+        ctx.err() << "Error: " << word_name
+                  << ": services disabled (role.services_enabled=false)\n"
+                     "  Fix: set role flag  services_enabled: true  in roles.json\n";
+        return false;
+    }
+    if (!perms->services_register) {
+        ctx.err() << "Error: " << word_name
+                  << ": modifying the shared services dictionary requires "
+                     "role.services_register=true\n"
+                     "  Fix: set role flag  services_register: true  in roles.json\n";
+        return false;
+    }
+    return true;
+}
+
 ServiceManager* require_manager(etil::core::ExecutionContext& ctx,
                                 const char* word_name) {
     auto* mgr = ctx.services();
@@ -70,8 +96,10 @@ bool prim_svc_evaluate(etil::core::ExecutionContext& ctx) {
         return false;
     }
 
-    // Permission gate (after pop so we can release on denial).
-    if (!require_services_enabled(ctx, "<evaluate>")) {
+    // Permission gate (after pop so we can release on denial). <evaluate>
+    // writes into the shared cross-session dictionary, so it needs
+    // services_register — not merely services_enabled (N2).
+    if (!require_services_register(ctx, "<evaluate>")) {
         hs->release();
         return false;
     }
@@ -129,7 +157,9 @@ bool prim_svc_tick(etil::core::ExecutionContext& ctx) {
         return false;
     }
 
-    if (!require_services_enabled(ctx, "<'>")) {
+    // <'> extracts an xt from the shared services dictionary; treat it as
+    // part of the registration surface and require services_register (N2).
+    if (!require_services_register(ctx, "<'>")) {
         hs->release();
         return false;
     }
@@ -140,13 +170,22 @@ bool prim_svc_tick(etil::core::ExecutionContext& ctx) {
     std::string name(hs->view());
     hs->release();
 
-    auto result = mgr->dict().lookup(name);
-    if (!result) {
-        ctx.data_stack().push(etil::core::Value(false));
-        return true;
+    // Hold bundle_mutex across the lookup + add_ref (SM6). The shared
+    // services dictionary is mutated under this same lock by <evaluate>
+    // and by drain-thread handlers that define words; an unlocked read
+    // could observe a torn map mid-insert/rehash and add_ref a bogus
+    // WordImpl*.
+    etil::core::WordImpl* impl = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> blk(mgr->bundle_mutex());
+        auto result = mgr->dict().lookup(name);
+        if (!result) {
+            ctx.data_stack().push(etil::core::Value(false));
+            return true;
+        }
+        impl = result->get();
+        impl->add_ref();
     }
-    auto* impl = result->get();
-    impl->add_ref();
     ctx.data_stack().push(etil::core::Value::from_xt(impl));
     ctx.data_stack().push(etil::core::Value(true));
     return true;
@@ -161,20 +200,16 @@ auto& svc_log() {
     return logger;
 }
 
-// Process-global counter for synthesizing request IDs. Combined with
-// the caller's session_id and a millisecond timestamp it's unique
-// enough for v1; Phase 6+ may switch to a UUID library if needed.
-std::atomic<uint64_t> g_next_request_id{1};
-
 std::string mint_request_id(const std::string& caller_session_id) {
-    auto seq = g_next_request_id.fetch_add(1, std::memory_order_relaxed);
-    auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::system_clock::now().time_since_epoch()).count();
+    // The request id is embedded in the per-call reply channel name. Make
+    // it unguessable (128 CSPRNG bits) so a session cannot predict another
+    // call's reply channel to intercept or forge a reply (SM10). A short
+    // sanitized session prefix is kept for log/debug readability only.
     std::string sid = caller_session_id.empty() ? "anon" : caller_session_id;
     // Sanitize the session_id for inclusion in a channel name (only
     // dot is special in Manifold patterns; replace with '-').
     for (auto& c : sid) if (c == '.') c = '-';
-    return sid + "-" + std::to_string(ms) + "-" + std::to_string(seq);
+    return sid + "-" + etil::core::secure_random_hex(16);
 }
 
 // services_call_grants pattern matcher. Mirrors the channel grant
@@ -206,7 +241,15 @@ bool require_services_call_grant(etil::core::ExecutionContext& ctx,
             // shape as the ChannelGrant ranking.
             size_t score = g.pattern.size();
             for (char c : g.pattern) if (c == '*') --score;
-            if (!best || score > best_specificity) {
+            const bool more_specific = !best || score > best_specificity;
+            // Deny wins ties at equal specificity, matching channel RBAC
+            // (rbac.cpp), so an explicit deny can't be bypassed purely by
+            // ordering it after an equally-specific allow in the config (N1).
+            const bool deny_breaks_tie =
+                best && score == best_specificity &&
+                g.effect == etil::mcp::ServiceGrant::Effect::Deny &&
+                best->effect != etil::mcp::ServiceGrant::Effect::Deny;
+            if (more_specific || deny_breaks_tie) {
                 best = &g;
                 best_specificity = score;
             }
@@ -287,9 +330,12 @@ bool prim_svc_register(etil::core::ExecutionContext& ctx) {
     xt_opt->release();
 
     if (handle == 0) {
-        ctx.err() << "Error: <register>: '" << name
-                  << "' is already registered (or name was empty)\n"
-                     "  Fix: <unregister> the existing handle first, or pick a unique name.\n";
+        ctx.err() << "Error: <register>: could not register '" << name << "'\n"
+                     "  Cause: the name is already registered, is invalid\n"
+                     "         (allowed: lowercase [a-z0-9._-], no wildcards,\n"
+                     "         no 'req'/'reply'/'system'/'etil' segments), or\n"
+                     "         the global service cap was reached.\n"
+                     "  Fix: <unregister> the existing handle, or pick a valid unique name.\n";
         return false;
     }
 
@@ -755,6 +801,19 @@ bool prim_svc_detach(etil::core::ExecutionContext& ctx) {
     auto* mgr = require_manager(ctx, "<detach>");
     if (!mgr) return false;
 
+    // Detach is a persistence primitive — the service (and its routes)
+    // outlives the registrant's session. It requires the dedicated
+    // services_detach capability, which operators withhold to prevent
+    // exactly this (SM-DETACH). services_admin implies it (an admin may
+    // detach any service); standalone (null perms) is exempt as usual.
+    if (auto* dperms = ctx.permissions();
+        dperms && !dperms->services_detach && !dperms->services_admin) {
+        ctx.err() << "Error: <detach>: detach not permitted "
+                     "(role.services_detach=false)\n"
+                     "  Fix: set role flag  services_detach: true  in roles.json\n";
+        return false;
+    }
+
     // Owner-or-services_admin enforcement (only when permissions
     // attached). Mirrors <unregister>.
     auto* perms = ctx.permissions();
@@ -797,10 +856,17 @@ bool prim_svc_list(etil::core::ExecutionContext& ctx) {
     auto* mgr = require_manager(ctx, "<list>");
     if (!mgr) return false;
 
+    // Cross-session recon guard (SM7): without services_admin a session
+    // only sees its own services. Standalone (null perms) sees all.
+    auto* perms = ctx.permissions();
+    const bool admin = !perms || perms->services_admin;
+    const std::string& caller_sid = ctx.session_id();
+
     auto* arr = new etil::core::HeapArray();
     for (const auto& n : mgr->service_names()) {
         etil::services::ServiceManager::EntryStats st{};
         if (!mgr->stats_for(n, st)) continue;  // raced with unregister
+        if (!admin && st.owner_session_id != caller_sid) continue;
         arr->push_back(etil::core::Value::from(entry_stats_to_map(st)));
     }
     ctx.data_stack().push(etil::core::Value::from(arr));
@@ -826,8 +892,15 @@ bool prim_svc_stats(etil::core::ExecutionContext& ctx) {
     std::string name(hs->view());
     hs->release();
 
+    // Cross-session recon guard (SM7): without services_admin a session
+    // may only stat its own services; others report not-found so their
+    // existence and owner aren't disclosed. Standalone sees all.
+    auto* perms = ctx.permissions();
+    const bool admin = !perms || perms->services_admin;
+
     etil::services::ServiceManager::EntryStats st{};
-    if (!mgr->stats_for(name, st)) {
+    if (!mgr->stats_for(name, st) ||
+        (!admin && st.owner_session_id != ctx.session_id())) {
         nlohmann::json err = {
             {"error", "not-found"},
             {"name", name},

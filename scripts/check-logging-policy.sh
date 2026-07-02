@@ -24,6 +24,7 @@ ALLOWLIST=(
     "examples/mcp_server.cpp"      # argparse before init
     "examples/simple_repl.cpp"     # config-load warnings, interactive output
     "src/core/logging.cpp"         # logging impl itself may fprintf on fallback
+    "src/core/secure_random.cpp"   # fatal abort when OS CSPRNG is unavailable
     "src/mcp/mcp_sse_out_sink.cpp" # std::fprintf in stderr_sink path (legacy)
     "src/manifold/sinks.cpp"       # stderr_sink implementation
 )

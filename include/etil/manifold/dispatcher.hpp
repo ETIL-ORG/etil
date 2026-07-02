@@ -63,6 +63,7 @@ struct DispatcherStats {
     uint64_t delivered_count       = 0;   ///< total deliveries attempted
     uint64_t dispatcher_exceptions = 0;   ///< sink throws caught
     uint64_t idle_transitions      = 0;   ///< queue-empty edges
+    uint64_t dropped_by_overflow   = 0;   ///< items dropped at the queue cap (S14)
 };
 
 class IDispatcher {

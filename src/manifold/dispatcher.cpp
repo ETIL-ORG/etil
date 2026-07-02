@@ -43,6 +43,7 @@ struct TdState {
     std::atomic<uint64_t>      delivered{0};
     std::atomic<uint64_t>      exceptions{0};
     std::atomic<uint64_t>      idle_transitions{0};
+    std::atomic<uint64_t>      dropped_overflow{0};
 
     // --- worker-exit notification (used by shutdown's bounded join) ---
     std::mutex                 done_mu;
@@ -132,10 +133,35 @@ public:
     ThreadDispatcher(const ThreadDispatcher&)            = delete;
     ThreadDispatcher& operator=(const ThreadDispatcher&) = delete;
 
+    // Upper bound on queued deliveries (S14). A fast publisher or a
+    // stalled sink used to grow this queue without limit — each item holds
+    // a full Message copy — a memory-exhaustion DoS. At the cap we drop the
+    // newest item and count it; the drop is logged (rate-limited) rather
+    // than silent so bounded coverage is visible.
+    static constexpr size_t kMaxQueueDepth = 100000;
+
     void enqueue(DeliveryItem item) override {
+        bool dropped = false;
+        uint64_t drop_total = 0;
         {
             std::lock_guard<std::mutex> lk(st_->mu);
-            st_->q.push(std::move(item));
+            if (st_->q.size() >= kMaxQueueDepth) {
+                dropped = true;
+                drop_total = st_->dropped_overflow.fetch_add(
+                    1, std::memory_order_relaxed) + 1;
+            } else {
+                st_->q.push(std::move(item));
+            }
+        }
+        if (dropped) {
+            // Log only on powers-of-two so a sustained overflow doesn't
+            // itself become a logging flood.
+            if ((drop_total & (drop_total - 1)) == 0) {
+                log()->warn("dispatcher queue full ({} items); dropped "
+                            "delivery (total dropped: {})",
+                            kMaxQueueDepth, drop_total);
+            }
+            return;
         }
         st_->cv.notify_one();
     }
@@ -198,6 +224,7 @@ public:
         s.delivered_count       = st_->delivered.load(std::memory_order_acquire);
         s.dispatcher_exceptions = st_->exceptions.load(std::memory_order_acquire);
         s.idle_transitions      = st_->idle_transitions.load(std::memory_order_acquire);
+        s.dropped_by_overflow   = st_->dropped_overflow.load(std::memory_order_acquire);
         return s;
     }
 

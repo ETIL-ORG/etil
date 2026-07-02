@@ -49,6 +49,18 @@ auto& log() {
     static auto logger = etil::core::logging::get("etil.db");
     return logger;
 }
+
+// Strip userinfo (user:password@) from a MongoDB connection string so
+// credentials never reach the logs (S8). Returns the URI with everything
+// between "//" and the first "@" replaced by "***".
+std::string redact_mongo_uri(const std::string& uri) {
+    auto scheme_end = uri.find("//");
+    if (scheme_end == std::string::npos) return uri;
+    auto userinfo_start = scheme_end + 2;
+    auto at = uri.find('@', userinfo_start);
+    if (at == std::string::npos) return uri;  // no userinfo present
+    return uri.substr(0, userinfo_start) + "***" + uri.substr(at);
+}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -184,7 +196,8 @@ bool MongoClient::connect(const std::string& uri, const std::string& db_name) {
         auto client = impl_->pool->acquire();
         (void)impl_->get_db(client);
 
-        log()->info("MongoDB connected: {} (database: {})", uri, db_name);
+        log()->info("MongoDB connected: {} (database: {})",
+                    redact_mongo_uri(uri), db_name);
         return true;
     } catch (const mongocxx::exception& e) {
         log()->error("MongoDB connection failed: {}", e.what());

@@ -114,6 +114,21 @@ Decision evaluate_access(const etil::mcp::RolePermissions* principal,
         return d;
     }
 
+    // 1b. Reserved manager-private namespace. The cross-session Service
+    // Manager owns etil.service.**; it publishes requests and replies and
+    // installs its subscriptions with a null principal (allowed above). No
+    // session-scoped principal may Read, Write, or Route these channels —
+    // otherwise a session could publish straight onto etil.service.<n>.req
+    // (bypassing the <call> grant check and forging the caller identity in
+    // the audit log) or read/forge replies on etil.service.<n>.reply.*
+    // (SM2 / SM10 / N3).
+    if (channel_matches("etil.service.**", channel)) {
+        d.allowed = false;
+        d.reason = DecisionReason::Denied_ExplicitDeny;
+        d.matched_pattern = "etil.service.**";
+        return d;
+    }
+
     // 2. Hard-wired bypass.
     if (is_hardwired(channel, action)) {
         d.allowed = true;

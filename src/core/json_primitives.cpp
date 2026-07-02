@@ -184,12 +184,43 @@ nlohmann::json heap_map_to_json(const HeapMap& map) {
     return obj;
 }
 
+// Maximum JSON nesting depth accepted by json-parse. nlohmann's
+// recursive-descent parser (and our recursive DOM→ETIL conversion) recurse
+// one native frame per nesting level, so unbounded depth on attacker input
+// overflows the C++ stack — which is NOT a parse_error and slips past the
+// catch below (S19). We reject over-deep input up front with a cheap linear
+// scan that ignores brackets appearing inside JSON strings.
+constexpr size_t MAX_JSON_DEPTH = 200;
+
+static bool json_depth_within_limit(const std::string& s, size_t max_depth) {
+    size_t depth = 0;
+    bool in_string = false;
+    bool escape = false;
+    for (char c : s) {
+        if (in_string) {
+            if (escape) escape = false;
+            else if (c == '\\') escape = true;
+            else if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') { in_string = true; }
+        else if (c == '[' || c == '{') { if (++depth > max_depth) return false; }
+        else if ((c == ']' || c == '}') && depth > 0) { --depth; }
+    }
+    return true;
+}
+
 // json-parse ( string -- json )
 bool prim_json_parse(ExecutionContext& ctx) {
     auto* hs = pop_string(ctx);
     if (!hs) return false;
     std::string str(hs->view());
     hs->release();
+    if (!json_depth_within_limit(str, MAX_JSON_DEPTH)) {
+        ctx.err() << "Error: json-parse: input nesting exceeds "
+                  << MAX_JSON_DEPTH << " levels\n";
+        return false;
+    }
     try {
         auto j = nlohmann::json::parse(str);
         auto* hj = new HeapJson(std::move(j));
@@ -205,9 +236,18 @@ bool prim_json_parse(ExecutionContext& ctx) {
 bool prim_json_dump(ExecutionContext& ctx) {
     auto* hj = pop_json(ctx);
     if (!hj) return false;
-    auto* hs = HeapString::create(hj->dump());
+    // dump() throws type_error on invalid UTF-8; catch it so a bad value
+    // reports an error instead of terminating the process (S19).
+    std::string out;
+    try {
+        out = hj->dump();
+    } catch (const nlohmann::json::exception& e) {
+        ctx.err() << "Error: json-dump: " << e.what() << "\n";
+        hj->release();
+        return false;
+    }
     hj->release();
-    ctx.data_stack().push(Value::from(hs));
+    ctx.data_stack().push(Value::from(HeapString::create(out)));
     return true;
 }
 
@@ -215,9 +255,16 @@ bool prim_json_dump(ExecutionContext& ctx) {
 bool prim_json_pretty(ExecutionContext& ctx) {
     auto* hj = pop_json(ctx);
     if (!hj) return false;
-    auto* hs = HeapString::create(hj->dump(2));
+    std::string out;
+    try {
+        out = hj->dump(2);
+    } catch (const nlohmann::json::exception& e) {
+        ctx.err() << "Error: json-pretty: " << e.what() << "\n";
+        hj->release();
+        return false;
+    }
     hj->release();
-    ctx.data_stack().push(Value::from(hs));
+    ctx.data_stack().push(Value::from(HeapString::create(out)));
     return true;
 }
 
