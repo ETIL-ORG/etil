@@ -39,6 +39,23 @@ auto& log() {
     static auto logger = etil::core::logging::get("etil.http");
     return logger;
 }
+
+// Length-independent constant-time string comparison. Folds the length
+// difference into the accumulator so neither the compared bytes nor the
+// lengths leak via early exit (S12).
+bool constant_time_equals(const std::string& a, const std::string& b) {
+    unsigned char diff = static_cast<unsigned char>(a.size() ^ b.size());
+    const size_t n = a.size();
+    for (size_t i = 0; i < n; ++i) {
+        // Index b modulo its length to keep every iteration doing identical
+        // work even when the sizes differ; the size mismatch above already
+        // forces a non-zero diff, so a false positive is impossible.
+        unsigned char bc = b.empty() ? 0
+            : static_cast<unsigned char>(b[i % b.size()]);
+        diff |= static_cast<unsigned char>(a[i]) ^ bc;
+    }
+    return diff == 0;
+}
 }
 
 HttpTransport::HttpTransport(HttpTransportConfig config)
@@ -363,6 +380,17 @@ void HttpTransport::setup_session_routes() {
             return;
         }
 
+        // Bind the addressed session to the authenticated identity (S1 IDOR
+        // fix). Without this, any authenticated client could drive another
+        // user's session by supplying its Mcp-Session-Id.
+        if (session_callbacks_.session_owner_matches &&
+            !session_callbacks_.session_owner_matches(client_session, jwt_user_id)) {
+            res.status = 403;
+            res.set_content(R"({"error":"Forbidden: session does not belong to caller"})",
+                            "application/json");
+            return;
+        }
+
         if (is_notification) {
             // Notifications: run handler synchronously, return 202
             clear_pending_notifications();
@@ -401,16 +429,16 @@ void HttpTransport::setup_session_routes() {
         res.set_header("Access-Control-Allow-Origin", "*");
 
         // Auth + session-id checks. GET SSE is only useful after a
-        // POST /mcp initialize has allocated a session.
-        if (!config_.api_key.empty()) {
-            auto auth = req.get_header_value("Authorization");
-            if (!validate_api_key(auth)) {
-                res.status = 401;
-                res.set_content(
-                    R"({"error":"Unauthorized: invalid or missing API key"})",
-                    "application/json");
-                return;
-            }
+        // POST /mcp initialize has allocated a session. Uses the same
+        // dual-mode (JWT or API-key) auth as POST so JWT-only deployments
+        // are not left with an unauthenticated SSE subscribe (S2).
+        std::string jwt_user_id;
+        if (!authenticate_request(req.get_header_value("Authorization"), jwt_user_id)) {
+            res.status = 401;
+            res.set_content(
+                R"({"error":"Unauthorized: invalid or missing credentials"})",
+                "application/json");
+            return;
         }
         auto client_session = req.get_header_value("Mcp-Session-Id");
         if (client_session.empty() ||
@@ -418,6 +446,15 @@ void HttpTransport::setup_session_routes() {
             res.status = 400;
             res.set_content(
                 R"({"error":"Missing or unknown Mcp-Session-Id"})",
+                "application/json");
+            return;
+        }
+        // Only the owning identity may subscribe to a session's SSE stream (S1).
+        if (session_callbacks_.session_owner_matches &&
+            !session_callbacks_.session_owner_matches(client_session, jwt_user_id)) {
+            res.status = 403;
+            res.set_content(
+                R"({"error":"Forbidden: session does not belong to caller"})",
                 "application/json");
             return;
         }
@@ -502,14 +539,14 @@ void HttpTransport::setup_session_routes() {
     server_->Delete("/mcp", [this](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "*");
 
-        if (!config_.api_key.empty()) {
-            auto auth = req.get_header_value("Authorization");
-            if (!validate_api_key(auth)) {
-                res.status = 401;
-                res.set_content(R"({"error":"Unauthorized: invalid or missing API key"})",
-                                "application/json");
-                return;
-            }
+        // Same dual-mode auth as POST so JWT-only deployments can't have
+        // sessions terminated by an unauthenticated DELETE (S2).
+        std::string jwt_user_id;
+        if (!authenticate_request(req.get_header_value("Authorization"), jwt_user_id)) {
+            res.status = 401;
+            res.set_content(R"({"error":"Unauthorized: invalid or missing credentials"})",
+                            "application/json");
+            return;
         }
 
         auto client_session = req.get_header_value("Mcp-Session-Id");
@@ -517,6 +554,14 @@ void HttpTransport::setup_session_routes() {
             !session_callbacks_.has_session(client_session)) {
             res.status = 404;
             res.set_content(R"({"error":"Not Found: invalid session ID"})",
+                            "application/json");
+            return;
+        }
+        // Only the owning identity may terminate a session (S1).
+        if (session_callbacks_.session_owner_matches &&
+            !session_callbacks_.session_owner_matches(client_session, jwt_user_id)) {
+            res.status = 403;
+            res.set_content(R"({"error":"Forbidden: session does not belong to caller"})",
                             "application/json");
             return;
         }
@@ -878,7 +923,10 @@ bool HttpTransport::validate_api_key(const std::string& auth_header) const {
     if (auth_header.substr(0, prefix.size()) != prefix) {
         return false;
     }
-    return auth_header.substr(prefix.size()) == config_.api_key;
+    // Constant-time comparison to avoid a byte-by-byte timing side channel
+    // that would let an attacker recover the API key (S12).
+    return constant_time_equals(auth_header.substr(prefix.size()),
+                                config_.api_key);
 }
 
 std::optional<nlohmann::json> HttpTransport::dispatch(const nlohmann::json& msg) {
@@ -916,5 +964,27 @@ bool HttpTransport::try_jwt_auth(const std::string& auth_header,
     return true;
 }
 #endif
+
+bool HttpTransport::authenticate_request(const std::string& auth_header,
+                                         std::string& out_user_id) const {
+    out_user_id.clear();
+
+#ifdef ETIL_JWT_ENABLED
+    if (config_.jwt_auth) {
+        std::string role, email;
+        if (try_jwt_auth(auth_header, out_user_id, role, email)) {
+            return true;
+        }
+    }
+#endif
+
+    if (!config_.api_key.empty()) {
+        return validate_api_key(auth_header);
+    }
+
+    // No credential configured — allow all (anonymous, empty user_id).
+    // Matches the POST /mcp fallback so the three verbs behave identically.
+    return true;
+}
 
 } // namespace etil::mcp

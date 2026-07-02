@@ -188,6 +188,14 @@ public:
     /// Check whether a session ID exists.
     bool has_session(const std::string& session_id) const;
 
+    /// Verify that the session is owned by the authenticated identity.
+    /// Returns true only when the session exists AND its recorded owning
+    /// user_id equals @p user_id. This binds every non-initialize request to
+    /// the identity that created the session (fixes cross-user hijack / IDOR):
+    /// API-key sessions have an empty owner and only match an empty user_id.
+    bool session_owner_matches(const std::string& session_id,
+                               const std::string& user_id) const;
+
     /// Number of active sessions.
     size_t session_count() const;
 

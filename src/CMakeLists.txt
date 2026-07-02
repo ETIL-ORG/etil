@@ -25,6 +25,7 @@ set(ETIL_CORE_SOURCES
     # src/core/version.cpp.in — defines ETIL_VERSION + ETIL_BUILD_TIMESTAMP.
     ${CMAKE_CURRENT_BINARY_DIR}/core/version.cpp
     core/logging.cpp
+    core/secure_random.cpp
     core/word_impl.cpp
     core/execution_context.cpp
     core/execution_output_tee.cpp

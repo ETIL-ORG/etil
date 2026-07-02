@@ -69,6 +69,13 @@ struct SessionCallbacks {
     std::function<void(const std::string&)> destroy_session;
     std::function<bool(const std::string&)> has_session;
 
+    /// Verify the addressed session is owned by the authenticated identity.
+    /// (session_id, authenticated_user_id) -> true iff the session exists and
+    /// its owning user_id matches. Used to reject cross-user session hijack
+    /// (IDOR) on every non-initialize POST/GET/DELETE request.
+    std::function<bool(const std::string& session_id,
+                       const std::string& user_id)> session_owner_matches;
+
     /// Optional — the Manifold channel service for §17 Phase B GET /mcp
     /// SSE streaming. When set, GET /mcp opens a chunked text/event-stream
     /// response and subscribes to etil.mcp.out.notification.** filtered by
@@ -146,6 +153,16 @@ private:
 
     void setup_routes();
     void setup_session_routes();
+
+    /// Authenticate a request using the same dual-mode logic as POST /mcp:
+    /// JWT (Bearer) preferred, static API key fallback, allow-all only when
+    /// neither is configured. Returns true on success and sets @p out_user_id
+    /// (empty for API-key or no-auth). Returns false only when a credential
+    /// was required but invalid/missing. Used by GET and DELETE /mcp so they
+    /// enforce the same auth as POST (S2). Takes the raw Authorization header
+    /// value (the header intentionally does not depend on httplib types).
+    bool authenticate_request(const std::string& auth_header,
+                              std::string& out_user_id) const;
 
     /// Dispatch a message to the legacy handler with catch-all protection.
     std::optional<nlohmann::json> dispatch(const nlohmann::json& msg);

@@ -4,10 +4,10 @@
 #include "etil/manifold/session_hmac.hpp"
 
 #include "etil/core/sha256.hpp"
+#include "etil/core/secure_random.hpp"
 
 #include <algorithm>
 #include <cstring>
-#include <random>
 
 namespace etil::manifold {
 
@@ -75,16 +75,12 @@ std::array<uint8_t, kDigestSize> hmac_sha256(const ProcessKey& key,
 } // namespace
 
 ProcessKey generate_process_key() {
-    std::random_device rd;
-    std::mt19937_64 gen(
-        (uint64_t(rd()) << 32) | uint64_t(rd()));
+    // Fill the whole key directly from the OS CSPRNG. Expanding a 64-bit
+    // mt19937_64 seed (as before) made the entire key a deterministic
+    // function of 64 recoverable bits, so a broker peer observing
+    // (session_id, Session-Hmac) pairs could brute-force it offline (S5).
     ProcessKey key{};
-    for (size_t i = 0; i < key.size(); i += 8) {
-        uint64_t v = gen();
-        for (size_t b = 0; b < 8 && i + b < key.size(); ++b) {
-            key[i + b] = uint8_t((v >> (b * 8)) & 0xFF);
-        }
-    }
+    etil::core::secure_random_bytes(key.data(), key.size());
     return key;
 }
 

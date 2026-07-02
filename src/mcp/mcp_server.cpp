@@ -6,6 +6,7 @@
 #include "etil/mcp/json_rpc.hpp"
 #include "etil/mcp/mcp_sse_out_sink.hpp"
 #include "etil/core/logging.hpp"
+#include "etil/core/secure_random.hpp"
 #include "etil/core/primitives.hpp"
 #include "etil/core/version.hpp"
 #include "etil/manifold/message.hpp"
@@ -193,26 +194,12 @@ McpServer::~McpServer() {
 // ---------------------------------------------------------------------------
 
 std::string McpServer::generate_session_id() {
-    // UUID v4: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
-    static thread_local std::mt19937 rng(std::random_device{}());
-    std::uniform_int_distribution<uint32_t> dist(0, 15);
-    std::uniform_int_distribution<uint32_t> dist_variant(8, 11);
-
-    const char hex[] = "0123456789abcdef";
-    std::string uuid(36, '-');
-    for (int i = 0; i < 36; ++i) {
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            continue; // dash
-        }
-        if (i == 14) {
-            uuid[i] = '4';
-        } else if (i == 19) {
-            uuid[i] = hex[dist_variant(rng)];
-        } else {
-            uuid[i] = hex[dist(rng)];
-        }
-    }
-    return uuid;
+    // Session IDs are a security token: they must be unpredictable so a
+    // client cannot guess another user's ID (they are the only routing key
+    // for a session). Draw all 122 random bits from the OS CSPRNG rather
+    // than a 32-bit-seeded mt19937 whose state is recoverable from a few
+    // observed outputs (S3).
+    return etil::core::secure_uuid_v4();
 }
 
 std::string McpServer::create_session(const std::string& user_id,
@@ -410,6 +397,14 @@ bool McpServer::has_session(const std::string& session_id) const {
 size_t McpServer::session_count() const {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     return sessions_.size();
+}
+
+bool McpServer::session_owner_matches(const std::string& session_id,
+                                      const std::string& user_id) const {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end()) return false;
+    return it->second->user_id == user_id;
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +625,10 @@ void McpServer::run_http(HttpTransport& transport) {
     };
     callbacks.destroy_session = [this](const std::string& id) { destroy_session(id); };
     callbacks.has_session = [this](const std::string& id) { return has_session(id); };
+    callbacks.session_owner_matches =
+        [this](const std::string& id, const std::string& user_id) {
+            return session_owner_matches(id, user_id);
+        };
     callbacks.channels = channels_.get();
 
     transport.run(
