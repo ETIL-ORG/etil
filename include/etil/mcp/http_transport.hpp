@@ -43,6 +43,10 @@ struct HttpTransportConfig {
     int port = 8080;
     std::string api_key;                          // Empty = no auth required
     std::vector<std::string> allowed_origins;     // Empty = allow all
+    // Max accepted request body in bytes (S11). Independent of any nginx
+    // cap so a client reaching :8080 directly can't OOM the server with a
+    // multi-GB body. 0 leaves httplib's (effectively unlimited) default.
+    size_t max_payload_bytes = 1u << 20;          // 1 MiB
 #ifdef ETIL_JWT_ENABLED
     const class JwtAuth* jwt_auth = nullptr;      // Non-owning; null = JWT disabled
     const struct AuthConfig* auth_config = nullptr;  // Non-owning; null = no config

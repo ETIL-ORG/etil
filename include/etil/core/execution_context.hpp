@@ -435,9 +435,20 @@ namespace etil::core {
         /// Error message from an error abort.
         const std::string& abort_error_message() const { return abort_error_message_; }
 
+        /// Absolute ceiling on native (C++) call recursion, enforced by
+        /// enter_call regardless of the configurable max_call_depth_. Under
+        /// the default limits max_call_depth_ is SIZE_MAX, so without this a
+        /// self-recursive word (`: r r ; r`) run from the REPL / evaluate /
+        /// an embedder would overflow the native stack and SIGSEGV (S16).
+        /// Chosen well below the measured stack-overflow depth (even in the
+        /// ASan build) with margin; the MCP interpret path sets its own,
+        /// tighter, configurable limit on top of this.
+        static constexpr size_t HARD_MAX_CALL_DEPTH = 2000;
+
         /// Increment call depth.  Returns false if max exceeded.
         bool enter_call() {
             if (call_depth_ >= max_call_depth_) return false;
+            if (call_depth_ >= HARD_MAX_CALL_DEPTH) return false;
             ++call_depth_;
             return true;
         }

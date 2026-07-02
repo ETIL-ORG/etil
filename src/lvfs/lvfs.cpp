@@ -104,10 +104,34 @@ std::string Lvfs::resolve_under(const std::string& base,
     fs::path joined = fs::path(base) / rel;
     fs::path canonical = joined.lexically_normal();
 
-    // Verify the result stays under base
+    // Verify the result stays under base (with a path-boundary check so
+    // base "/home/u" doesn't match sibling "/home/u2"). When base already
+    // ends in '/', the prefix match alone establishes the boundary.
     std::string result = canonical.string();
-    if (result.compare(0, base.size(), base) != 0) {
+    const bool base_has_sep = !base.empty() && base.back() == '/';
+    if (result.compare(0, base.size(), base) != 0 ||
+        (!base_has_sep && result.size() > base.size() &&
+         result[base.size()] != '/')) {
         return {};
+    }
+
+    // Symlink-aware confinement (S20): lexical normalization does NOT
+    // resolve symlink components, so a pre-existing symlink inside base
+    // could point outside it while the textual path still looks contained
+    // (the OS follows it on open). Resolve symlinks on both base and target
+    // and reject if the real target escapes base. If canonicalization fails
+    // (e.g. permission), fall back to the lexical result already vetted above.
+    std::error_code ec_base, ec_tgt;
+    fs::path canon_base = fs::weakly_canonical(fs::path(base), ec_base);
+    fs::path canon_tgt  = fs::weakly_canonical(joined, ec_tgt);
+    if (!ec_base && !ec_tgt) {
+        std::string b = canon_base.string();
+        std::string t = canon_tgt.string();
+        const bool b_has_sep = !b.empty() && b.back() == '/';
+        if (t.compare(0, b.size(), b) != 0 ||
+            (!b_has_sep && t.size() > b.size() && t[b.size()] != '/')) {
+            return {};
+        }
     }
 
     return result;
@@ -317,6 +341,12 @@ std::optional<std::string> Lvfs::read_file(const std::string& path) const {
 
     std::error_code ec;
     if (!fs::is_regular_file(fs_path, ec)) return std::nullopt;
+
+    // Reject oversized files before slurping the whole thing into memory
+    // (S21) — an unbounded read is a memory-exhaustion DoS.
+    constexpr std::uintmax_t MAX_READ_FILE_SIZE = 256u * 1024 * 1024;  // 256 MiB
+    auto fsize = fs::file_size(fs_path, ec);
+    if (!ec && fsize > MAX_READ_FILE_SIZE) return std::nullopt;
 
     std::ifstream ifs(fs_path, std::ios::in);
     if (!ifs.is_open()) return std::nullopt;

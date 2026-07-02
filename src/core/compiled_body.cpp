@@ -85,6 +85,14 @@ bool execute_compiled(ByteCode& code, ExecutionContext& ctx) {
                     return false;
                 }
             } else if (impl->bytecode()) {
+                // Snapshot the source location BEFORE the recursive call.
+                // A word that forgets/redefines itself during execution can
+                // drop the dictionary's last ref to `impl` and free it, so
+                // reading impl->source_file()/source_line() on the error
+                // path afterward would be a use-after-free (S18). instr and
+                // its bytecode belong to the caller's frame and stay alive.
+                auto def_file = impl->source_file();
+                auto def_line = impl->source_line();
                 if (!ctx.enter_call()) {
                     ctx.err() << "Error: maximum call depth exceeded\n";
                     return false;
@@ -94,12 +102,9 @@ bool execute_compiled(ByteCode& code, ExecutionContext& ctx) {
                 if (!ok) {
                     if (!ctx.abort_requested()) {
                         ctx.err() << "  in '" << instr.word_name << "'";
-                        if (impl) {
-                            auto sf = impl->source_file();
-                            auto sl = impl->source_line();
-                            if (sf && sl) {
-                                ctx.err() << " (defined at " << *sf << ":" << *sl << ")";
-                            }
+                        if (def_file && def_line) {
+                            ctx.err() << " (defined at " << *def_file << ":"
+                                      << *def_line << ")";
                         }
                         ctx.err() << "\n";
                     }
@@ -159,7 +164,12 @@ bool execute_compiled(ByteCode& code, ExecutionContext& ctx) {
 
         case Instruction::Op::DoLoop: {
             if (local_rstack.size() < 2) return false;
-            int64_t index = local_rstack.back().as_int + 1;
+            // Signed overflow is UB; add with a builtin and let it wrap
+            // defined-ly at INT64_MAX so the loop terminates instead of
+            // tripping UBSan / miscompiling (S27).
+            int64_t index;
+            __builtin_add_overflow(local_rstack.back().as_int,
+                                   static_cast<int64_t>(1), &index);
             int64_t limit = local_rstack[local_rstack.size() - 2].as_int;
             if (index >= limit) {
                 // Loop done
@@ -188,7 +198,8 @@ bool execute_compiled(ByteCode& code, ExecutionContext& ctx) {
             }
             int64_t index = local_rstack.back().as_int;
             int64_t limit = local_rstack[local_rstack.size() - 2].as_int;
-            int64_t new_index = index + increment;
+            int64_t new_index;  // defined wraparound on overflow (S27)
+            __builtin_add_overflow(index, increment, &new_index);
             // Standard FORTH +LOOP: terminates when index crosses the boundary
             bool crossed = (increment > 0)
                            ? (index < limit && new_index >= limit)

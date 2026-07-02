@@ -216,9 +216,10 @@ bool prim_substr(ExecutionContext& ctx) {
     if (start < 0) start = 0;
     if (static_cast<size_t>(start) > sv.size()) start = static_cast<int64_t>(sv.size());
     if (len < 0) len = 0;
-    if (static_cast<size_t>(start + len) > sv.size()) {
-        len = static_cast<int64_t>(sv.size()) - start;
-    }
+    // Compare without computing start+len, which can overflow int64 (UB)
+    // for a huge len (S28). start is already clamped to [0, size].
+    int64_t avail = static_cast<int64_t>(sv.size()) - start;
+    if (len > avail) len = avail;
     auto* result = HeapString::create(sv.substr(static_cast<size_t>(start),
                                                  static_cast<size_t>(len)));
     if (tainted) result->set_tainted(true);
@@ -308,6 +309,18 @@ bool prim_ssplit(ExecutionContext& ctx);  // Forward declaration — needs HeapA
 // sjoin ( array delim -- str ) — join array of strings with delimiter
 bool prim_sjoin(ExecutionContext& ctx);  // Forward declaration — needs HeapArray
 
+// ReDoS mitigation (S30): std::regex has no time budget and can backtrack
+// catastrophically (or recurse deeply) on adversarial patterns/inputs,
+// burning CPU without ever throwing regex_error. Bound both the pattern
+// and subject length so the worst case is bounded; over-limit inputs are
+// treated as "no match" / passthrough by the callers below.
+static constexpr size_t MAX_REGEX_PATTERN_LEN = 4096;
+static constexpr size_t MAX_REGEX_INPUT_LEN   = 65536;
+static bool regex_within_limits(size_t pattern_len, size_t input_len) {
+    return pattern_len <= MAX_REGEX_PATTERN_LEN &&
+           input_len <= MAX_REGEX_INPUT_LEN;
+}
+
 // sregex-find ( str pattern -- index ) — regex search, -1 if no match
 bool prim_sregex_find(ExecutionContext& ctx) {
     auto* pattern = pop_string(ctx);
@@ -319,6 +332,8 @@ bool prim_sregex_find(ExecutionContext& ctx) {
     }
     int64_t result = -1;
     try {
+        if (!regex_within_limits(pattern->length(), str->length()))
+            throw std::regex_error(std::regex_constants::error_complexity);
         std::regex re(pattern->c_str(), pattern->length());
         std::cmatch match;
         if (std::regex_search(str->c_str(), match, re)) {
@@ -351,10 +366,12 @@ bool prim_sregex_replace(ExecutionContext& ctx) {
     bool str_was_tainted = str->is_tainted();
     std::string result(str->view());
     try {
+        if (!regex_within_limits(pattern->length(), result.size()))
+            throw std::regex_error(std::regex_constants::error_complexity);
         std::regex re(pattern->c_str(), pattern->length());
         result = std::regex_replace(result, re, std::string(repl->view()));
     } catch (const std::regex_error&) {
-        // Invalid pattern — return original string
+        // Invalid or over-large pattern/input — return original string
     }
     str->release();
     pattern->release();
@@ -388,6 +405,8 @@ static bool regex_match_common(ExecutionContext& ctx, bool full_match) {
     HeapArray* arr = nullptr;
     try {
         std::string s(str->view());
+        if (!regex_within_limits(pattern->length(), s.size()))
+            throw std::regex_error(std::regex_constants::error_complexity);
         std::smatch match;
         std::regex re(pattern->c_str(), pattern->length());
         bool matched = full_match
@@ -427,7 +446,12 @@ bool prim_sregex_match(ExecutionContext& ctx) {
 
 // --- sprintf helpers ---
 
-enum class ArgType { Int, Float, Str, Char, None };
+// None: %% — emit a single '%', consume no arg.
+// Literal: an unknown/unsupported conversion (e.g. %p, %S, %m) — emit the
+// specifier verbatim and consume no arg. This closes the format-type
+// confusion / pointer-leak in S7: unknown conversions used to be treated
+// as %s and fed a char* to snprintf under a foreign conversion.
+enum class ArgType { Int, Float, Str, Char, None, Literal };
 
 struct FormatSpec {
     size_t pos;     // start position in format string
@@ -450,12 +474,28 @@ std::vector<FormatSpec> parse_format_specs(std::string_view fmt) {
         // Skip flags: -, +, space, 0, #
         while (i < fmt.size() && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' ||
                                    fmt[i] == '0' || fmt[i] == '#')) ++i;
-        // Skip width (digits)
-        while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
-        // Skip precision (.digits)
+        // Width (digits). Cap the value: a huge width like %2000000000d
+        // makes snprintf demand a multi-GB buffer → bad_alloc → terminate
+        // (S29). An over-large field is emitted verbatim instead.
+        constexpr uint64_t kMaxFieldWidth = 1u << 20;  // 1 MiB
+        bool field_too_wide = false;
+        {
+            uint64_t w = 0;
+            while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') {
+                w = w * 10 + static_cast<uint64_t>(fmt[i] - '0');
+                if (w > kMaxFieldWidth) field_too_wide = true;
+                ++i;
+            }
+        }
+        // Precision (.digits) — same cap.
         if (i < fmt.size() && fmt[i] == '.') {
             ++i;
-            while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
+            uint64_t p = 0;
+            while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') {
+                p = p * 10 + static_cast<uint64_t>(fmt[i] - '0');
+                if (p > kMaxFieldWidth) field_too_wide = true;
+                ++i;
+            }
         }
         // Skip length modifiers (h, hh, l, ll, L, z, j, t, q)
         while (i < fmt.size() && (fmt[i] == 'h' || fmt[i] == 'l' || fmt[i] == 'L' ||
@@ -477,8 +517,13 @@ std::vector<FormatSpec> parse_format_specs(std::string_view fmt) {
         case 'n':
             return {}; // Security: reject %n
         default:
-            at = ArgType::Str; break;
+            // Unknown/unsupported conversion (incl. %p, %S, %C, %m): emit
+            // the specifier verbatim, consume no arg (S7).
+            at = ArgType::Literal; break;
         }
+        // An over-wide width/precision is emitted verbatim rather than
+        // forwarded to snprintf (S29).
+        if (field_too_wide) at = ArgType::Literal;
         specs.push_back({start, i - start, at});
     }
     return specs;
@@ -742,10 +787,11 @@ bool prim_sprintf(ExecutionContext& ctx) {
         }
     }
 
-    // Count how many args we need (specs with ArgType != None)
+    // Count how many args we need (specs that actually consume one —
+    // None (%%) and Literal (unknown conv) consume nothing).
     size_t nargs = 0;
     for (auto& sp : specs) {
-        if (sp.arg != ArgType::None) ++nargs;
+        if (sp.arg != ArgType::None && sp.arg != ArgType::Literal) ++nargs;
     }
 
     // Pop nargs values from stack
@@ -786,6 +832,9 @@ bool prim_sprintf(ExecutionContext& ctx) {
         if (sp.arg == ArgType::None) {
             // %% → literal %
             result += '%';
+        } else if (sp.arg == ArgType::Literal) {
+            // Unknown/unsupported conversion — emit verbatim, no arg (S7).
+            result.append(spec_str.data(), spec_str.size());
         } else {
             const Value& v = args[arg_idx++];
             char conv = spec_str.back();
@@ -846,7 +895,26 @@ bool prim_sprintf(ExecutionContext& ctx) {
                 bool arg_tainted = false;
                 std::string sval = value_to_str_taint(v, &arg_tainted);
                 if (arg_tainted) any_tainted = true;
-                result += safe_sprintf_str(spec_str, sval);
+                // Rebuild the spec as %[flags][width][.prec]s with NO length
+                // modifiers. A surviving 'l'/'L' (from %ls) would make
+                // snprintf reinterpret our char* as wchar_t* and walk off
+                // the end → OOB read (S7). Force the conversion to 's'.
+                std::string sspec;
+                sspec.reserve(spec_str.size());
+                size_t si = 0;
+                sspec += spec_str[si++];  // '%'
+                while (si < spec_str.size() && (spec_str[si] == '-' || spec_str[si] == '+' ||
+                       spec_str[si] == ' ' || spec_str[si] == '0' || spec_str[si] == '#'))
+                    sspec += spec_str[si++];
+                while (si < spec_str.size() && spec_str[si] >= '0' && spec_str[si] <= '9')
+                    sspec += spec_str[si++];
+                if (si < spec_str.size() && spec_str[si] == '.') {
+                    sspec += spec_str[si++];
+                    while (si < spec_str.size() && spec_str[si] >= '0' && spec_str[si] <= '9')
+                        sspec += spec_str[si++];
+                }
+                sspec += 's';
+                result += safe_sprintf_str(sspec, sval);
                 break;
             }
             case ArgType::Char: {

@@ -60,7 +60,13 @@ bool constant_time_equals(const std::string& a, const std::string& b) {
 
 HttpTransport::HttpTransport(HttpTransportConfig config)
     : config_(std::move(config))
-    , server_(std::make_unique<httplib::Server>()) {}
+    , server_(std::make_unique<httplib::Server>()) {
+    // Bound the accepted request body independent of any upstream proxy so
+    // a direct client on :8080 can't exhaust memory with a huge body (S11).
+    if (config_.max_payload_bytes > 0) {
+        server_->set_payload_max_length(config_.max_payload_bytes);
+    }
+}
 
 HttpTransport::~HttpTransport() {
     shutdown();

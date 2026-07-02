@@ -163,6 +163,19 @@ std::optional<ProviderUserInfo> GoogleProvider::get_user_info(
     }
 
     if (j.contains("email") && j["email"].is_string()) {
+        // Only accept the email if Google reports it verified (S9). The
+        // email is the user-store unique key, so an unverified address
+        // would let an attacker collide with / spoof another user's record.
+        // Google returns email_verified as a bool (or the string "true").
+        bool verified = false;
+        if (j.contains("email_verified")) {
+            const auto& ev = j["email_verified"];
+            if (ev.is_boolean()) verified = ev.get<bool>();
+            else if (ev.is_string()) verified = (ev.get<std::string>() == "true");
+        }
+        if (!verified) {
+            return std::nullopt;
+        }
         info.email = j["email"].get<std::string>();
     }
 
