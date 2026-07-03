@@ -25,6 +25,7 @@
 #include "etil/core/value_helpers.hpp"
 #include "etil/core/word_impl.hpp"
 #include "etil/manifold/service.hpp"
+#include "etil/manifold/message.hpp"
 #include "etil/mcp/role_permissions.hpp"
 #include "etil/services/service_manager.hpp"
 #include "etil/services/service_primitives.hpp"
@@ -32,10 +33,13 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <typeindex>
 
 namespace {
 
@@ -650,6 +654,217 @@ TEST_F(ServiceTilTest, ListAndStatsRequireServicesEnabled) {
     EXPECT_FALSE(prim_svc_stats(A.ctx()));
     // Same diagnostic — services_enabled error path.
     EXPECT_EQ(A.ctx().data_stack().size(), 0u);
+}
+
+// log.collector service: register a handler that taps etil.evolution.** to a
+// file sink, driven by { "op": "file-on"/"file-off", "path": ... } calls, with
+// handle state held in the services bundle. Proves the "logging as a service"
+// pattern end-to-end: cross-session control + server-wide capture.
+TEST_F(ServiceTilTest, LogCollectorFileSink) {
+    Session A(channels_, manager_.get(), "session-A");
+    A.grant_all_services();
+    // The handler taps channels under the registrant's perms, so it needs the
+    // channel route-admin capability, the master switch, AND a matching
+    // channel grant carrying the Route action on the tapped pattern.
+    A.perms.channels_enabled = true;
+    A.perms.channels_route_admin = true;
+    {
+        etil::manifold::ChannelGrant g;
+        g.pattern = "etil.evolution.**";
+        g.actions = etil::manifold::ChannelAction::Route |
+                    etil::manifold::ChannelAction::Read;
+        g.effect = etil::manifold::ChannelGrant::Effect::Allow;
+        A.perms.channel_grants.push_back(g);
+    }
+
+    const std::string path = "/tmp/etil-lc-svc-test.log";
+    std::remove(path.c_str());
+
+    // Define the collector into the shared services bundle. `variable` isn't
+    // in the bundle (no builtins loaded), but its building blocks create/, are
+    // primitives, so we define it first.
+    auto* xt = define_in_services(
+        ": variable create 0 , ;\n"
+        "variable _lc-file-h\n"
+        "variable _lc-mq-h\n"
+        "variable _lc-pattern\n"
+        "s\" etil.evolution.**\" _lc-pattern !\n"
+        ": lc-file-off _lc-file-h @ dup 0= if drop else channel-route-remove 0 _lc-file-h ! then ;\n"
+        ": lc-file-on lc-file-off _lc-pattern @ channel-tap-file dup 0= if drop else _lc-file-h ! then ;\n"
+        ": lc-mq-off _lc-mq-h @ dup 0= if drop else channel-route-remove 0 _lc-mq-h ! then ;\n"
+        ": lc-mq-on lc-mq-off _lc-pattern @ channel-tap-nats dup 0= if drop else _lc-mq-h ! then ;\n"
+        ": lc-ok map-new s\" ok\" true map-set s\" \" swap <reply> ;\n"
+        ": log-collector-handler\n"
+        "  dup s\" op\" map-get\n"
+        "  dup s\" file-on\"  s= if drop s\" path\" map-get lc-file-on lc-ok else\n"
+        "  dup s\" file-off\" s= if drop drop lc-file-off lc-ok else\n"
+        "  dup s\" mq-on\"    s= if drop dup s\" url\" map-get swap s\" codec\" map-get lc-mq-on lc-ok else\n"
+        "  dup s\" mq-off\"   s= if drop drop lc-mq-off lc-ok else\n"
+        "  dup s\" collect\"  s= if drop s\" pattern\" map-get _lc-pattern ! lc-ok else\n"
+        "  dup s\" status\"   s= if drop drop\n"
+        "    map-new _lc-pattern @ s\" pattern\" swap map-set\n"
+        "    _lc-file-h @ s\" file\" swap map-set\n"
+        "    _lc-mq-h @ s\" mq\" swap map-set\n"
+        "    s\" \" swap <reply> else\n"
+        "  drop drop map-new s\" ok\" false map-set s\" error\" s\" unknown-op\" map-set s\" \" swap <reply>\n"
+        "  then then then then then then\n"
+        ";\n",
+        "log-collector-handler", A);
+
+    A.push_str("log.collector");
+    A.ctx().data_stack().push(Value::from_xt(xt));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    ASSERT_TRUE(A.ctx().data_stack().pop().has_value());  // handle
+
+    etil::core::set_pipeline_wait_timeout_seconds(2.0);
+
+    auto call = [&](HeapMap* args) -> HeapMap* {
+        A.push_str("log.collector");
+        A.ctx().data_stack().push(Value::from(args));
+        EXPECT_TRUE(prim_svc_call(A.ctx()));
+        return A.pop_map();
+    };
+
+    // file-on
+    {
+        auto* args = new HeapMap();
+        args->set("op", Value::from(HeapString::create("file-on")));
+        args->set("path", Value::from(HeapString::create(path)));
+        auto* r = call(args);
+        ASSERT_NE(r, nullptr);
+        EXPECT_FALSE(r->has("error")) << "bundle_err: " << bundle_err_.str()
+                                      << " A.err: " << A.err.str();
+        r->release();
+    }
+
+    // Publish an evolution event; the tap should capture it to the file.
+    {
+        etil::manifold::Message m;
+        m.channel = "etil.evolution.substitute";
+        m.payload = std::string("mutation: substitute foo->bar");
+        m.payload_type = std::type_index(typeid(std::string));
+        channels_->publish(std::move(m));
+        channels_->flush_for_tests();
+    }
+
+    // file-off
+    {
+        auto* args = new HeapMap();
+        args->set("op", Value::from(HeapString::create("file-off")));
+        auto* r = call(args);
+        ASSERT_NE(r, nullptr);
+        EXPECT_FALSE(r->has("error"));
+        r->release();
+    }
+
+    // The captured file should contain the published event.
+    std::ifstream ifs(path);
+    ASSERT_TRUE(ifs.is_open()) << "collector file not created: " << path;
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_NE(content.find("substitute foo->bar"), std::string::npos)
+        << "file did not capture the evolution event; content:\n" << content;
+    std::remove(path.c_str());
+
+    // status reports the current pattern and (now-off) file handle.
+    {
+        auto* args = new HeapMap();
+        args->set("op", Value::from(HeapString::create("status")));
+        auto* r = call(args);
+        ASSERT_NE(r, nullptr);
+        EXPECT_TRUE(r->has("pattern"));
+        EXPECT_TRUE(r->has("file"));
+        EXPECT_TRUE(r->has("mq"));
+        r->release();
+    }
+
+    // collect narrows the pattern.
+    {
+        auto* args = new HeapMap();
+        args->set("op", Value::from(HeapString::create("collect")));
+        args->set("pattern",
+                  Value::from(HeapString::create("etil.evolution.substitute.**")));
+        auto* r = call(args);
+        ASSERT_NE(r, nullptr);
+        EXPECT_FALSE(r->has("error"));
+        r->release();
+    }
+
+    // unknown op is reported cleanly.
+    {
+        auto* args = new HeapMap();
+        args->set("op", Value::from(HeapString::create("bogus")));
+        auto* r = call(args);
+        ASSERT_NE(r, nullptr);
+        EXPECT_TRUE(r->has("error"));
+        r->release();
+    }
+}
+
+// Cross-session: A registers log.collector; a *different* session B controls
+// it (turns on the file sink), proving the collector is shared/server-wide.
+TEST_F(ServiceTilTest, LogCollectorCrossSession) {
+    Session A(channels_, manager_.get(), "session-A");
+    Session B(channels_, manager_.get(), "session-B");
+    for (Session* s : {&A, &B}) {
+        s->grant_all_services();
+        s->perms.channels_enabled = true;
+        s->perms.channels_route_admin = true;
+        etil::manifold::ChannelGrant g;
+        g.pattern = "etil.evolution.**";
+        g.actions = etil::manifold::ChannelAction::Route |
+                    etil::manifold::ChannelAction::Read;
+        g.effect = etil::manifold::ChannelGrant::Effect::Allow;
+        s->perms.channel_grants.push_back(g);
+    }
+
+    const std::string path = "/tmp/etil-lc-xsession.log";
+    std::remove(path.c_str());
+
+    auto* xt = define_in_services(
+        ": variable create 0 , ;\n"
+        "variable _lcx-file-h\n"
+        "variable _lcx-pattern\n"
+        "s\" etil.evolution.**\" _lcx-pattern !\n"
+        ": lcx-file-off _lcx-file-h @ dup 0= if drop else channel-route-remove 0 _lcx-file-h ! then ;\n"
+        ": lcx-file-on lcx-file-off _lcx-pattern @ channel-tap-file dup 0= if drop else _lcx-file-h ! then ;\n"
+        ": lcx-handler dup s\" op\" map-get s\" file-on\" s= if s\" path\" map-get lcx-file-on else drop then\n"
+        "  map-new s\" ok\" true map-set s\" \" swap <reply> ;\n",
+        "lcx-handler", A);
+    A.push_str("log.collector.x");
+    A.ctx().data_stack().push(Value::from_xt(xt));
+    ASSERT_TRUE(prim_svc_register(A.ctx()));
+    ASSERT_TRUE(A.ctx().data_stack().pop().has_value());
+
+    etil::core::set_pipeline_wait_timeout_seconds(2.0);
+
+    // B (not the registrant) turns the file sink on.
+    auto* args = new HeapMap();
+    args->set("op", Value::from(HeapString::create("file-on")));
+    args->set("path", Value::from(HeapString::create(path)));
+    B.push_str("log.collector.x");
+    B.ctx().data_stack().push(Value::from(args));
+    ASSERT_TRUE(prim_svc_call(B.ctx()));
+    auto* r = B.pop_map();
+    ASSERT_NE(r, nullptr);
+    EXPECT_FALSE(r->has("error")) << "bundle_err: " << bundle_err_.str();
+    r->release();
+
+    // A publishes an evolution event; the sink B installed captures it.
+    etil::manifold::Message m;
+    m.channel = "etil.evolution.grow";
+    m.payload = std::string("xsession-grow-event");
+    m.payload_type = std::type_index(typeid(std::string));
+    channels_->publish(std::move(m));
+    channels_->flush_for_tests();
+
+    std::ifstream ifs(path);
+    ASSERT_TRUE(ifs.is_open());
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_NE(content.find("xsession-grow-event"), std::string::npos)
+        << "cross-session capture failed; content:\n" << content;
+    std::remove(path.c_str());
 }
 
 } // namespace

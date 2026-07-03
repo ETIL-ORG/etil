@@ -1,0 +1,69 @@
+# Copyright (c) 2026 Mark Deazley. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# log-collector-service.til — register the `log.collector` service.
+#
+# "Logging as a service": this compiles the collector into the shared
+# services-bundle and registers it under `log.collector`, so ANY session can
+# turn logging sinks on/off and re-point them via <call>. The two sinks (file
+# + MQ) are independent; taps live on the server-wide ChannelService, so a
+# collector controls capture for every session at once. Handle state lives in
+# the services bundle, so it survives the controlling session ending (and can
+# be made permanent with the returned service handle + <detach>).
+#
+# Load once from a session that holds the required capabilities (see below):
+#     include data/log-collector-service.til
+# Then, from ANY session with a services_call_grant on log.collector:
+#     s" /tmp/evo.log" log-file-on
+#     log-file-off
+#     s" nats://nats:4222" s" json" log-mq-on
+#     log-mq-off
+#     s" etil.evolution.substitute.**" log-collect!   # then re-arm a sink
+#     log-status
+#
+# RBAC the REGISTERING session needs (the handler taps under its perms):
+#   services_enabled + services_register; channels_enabled +
+#   channels_route_admin + a Route channel-grant on the tapped pattern
+#   (etil.evolution.** by default); and channels_network_sink for the MQ sink
+#   (enforced per audit S4). CALLERS need a services_call_grant on log.collector.
+#
+# ETIL notes: the service defs go into the services bundle via <evaluate>;
+# `s| ... |` is single-line, so each def below is one line. `variable` isn't
+# in the bundle (no builtins there), but create/, are primitives, so we define
+# it first. Loaded via `include`, the multi-line caller words below are fine.
+
+# --- Compile the collector into the services bundle ------------------------
+s| : variable create 0 , ; | <evaluate>
+s| variable _lc-file-h | <evaluate>
+s| variable _lc-mq-h | <evaluate>
+s| variable _lc-pattern | <evaluate>
+s| s" etil.evolution.**" _lc-pattern ! | <evaluate>
+s| : lc-file-off _lc-file-h @ dup 0= if drop else channel-route-remove 0 _lc-file-h ! then ; | <evaluate>
+s| : lc-file-on lc-file-off _lc-pattern @ channel-tap-file dup 0= if drop else _lc-file-h ! then ; | <evaluate>
+s| : lc-mq-off _lc-mq-h @ dup 0= if drop else channel-route-remove 0 _lc-mq-h ! then ; | <evaluate>
+s| : lc-mq-on lc-mq-off _lc-pattern @ channel-tap-nats dup 0= if drop else _lc-mq-h ! then ; | <evaluate>
+s| : lc-ok map-new s" ok" true map-set s" " swap <reply> ; | <evaluate>
+s| : log-collector-handler dup s" op" map-get dup s" file-on" s= if drop s" path" map-get lc-file-on lc-ok else dup s" file-off" s= if drop drop lc-file-off lc-ok else dup s" mq-on" s= if drop dup s" url" map-get swap s" codec" map-get lc-mq-on lc-ok else dup s" mq-off" s= if drop drop lc-mq-off lc-ok else dup s" collect" s= if drop s" pattern" map-get _lc-pattern ! lc-ok else dup s" status" s= if drop drop map-new _lc-pattern @ s" pattern" swap map-set _lc-file-h @ s" file" swap map-set _lc-mq-h @ s" mq" swap map-set s" " swap <reply> else drop drop map-new s" ok" false map-set s" error" s" unknown-op" map-set s" " swap <reply> then then then then then then ; | <evaluate>
+
+# --- Register it; keep the handle for <detach>/<unregister> -----------------
+variable _lc-service-handle
+s" log-collector-handler" <'> drop  s" log.collector" swap <register>  _lc-service-handle !
+
+# --- Caller-side high-level words (this or any session) ---------------------
+# Each builds a {op, ...} args map and <call>s log.collector, discarding the
+# {ok:true} ack. log-status leaves the status map on the stack. Kept single-
+# line so the file works under both `include` and the TUI's line-by-line
+# --exec. Stack effects (as # notes, since ETIL has no ( ) comments):
+#   log-file-on  ( path-str -- )      log-file-off ( -- )
+#   log-mq-on    ( url codec -- )      log-mq-off   ( -- )
+#   log-collect! ( pattern-str -- )    log-status   ( -- status-map )
+#   log-collector-detach ( -- )
+: log-file-on map-new s" op" s" file-on" map-set swap s" path" swap map-set s" log.collector" swap <call> drop ;
+: log-file-off map-new s" op" s" file-off" map-set s" log.collector" swap <call> drop ;
+: log-mq-on map-new swap s" codec" swap map-set swap s" url" swap map-set s" op" s" mq-on" map-set s" log.collector" swap <call> drop ;
+: log-mq-off map-new s" op" s" mq-off" map-set s" log.collector" swap <call> drop ;
+: log-collect! map-new s" op" s" collect" map-set swap s" pattern" swap map-set s" log.collector" swap <call> drop ;
+: log-status map-new s" op" s" status" map-set s" log.collector" swap <call> ;
+: log-collector-detach _lc-service-handle @ <detach> ;
+
+." log.collector registered." cr
