@@ -4,6 +4,8 @@
 #include "etil/core/execution_context.hpp"
 
 #include "etil/core/execution_output_tee.hpp"
+#include "etil/evolution/evolution_engine.hpp"  // logger() — light up evolution channels
+#include "etil/evolution/evolve_logger.hpp"     // EvolveLogger::set_channels
 
 #ifndef ETIL_WASM_BUILD
 #include "etil/fileio/uv_session.hpp"
@@ -35,6 +37,15 @@ void ExecutionContext::set_channels(etil::manifold::ChannelService* c) {
     channels_ = c;
     if (c) rebuild_stdout_tee();
     else   clear_stdout_tee();
+    // Light up the evolution logger's Phase 4d channel absorption in
+    // lockstep with the context. With this, every EvolveLogger log()/detail()
+    // additionally publishes onto etil.evolution.<category> — the 17 per-
+    // category channels that were implemented but dormant (no caller wired
+    // the logger to a ChannelService). Attaching/detaching the service now
+    // drives both the stdout tee and the evolution channels symmetrically.
+    if (evolution_engine_) {
+        evolution_engine_->logger().set_channels(c);
+    }
 }
 
 void ExecutionContext::set_session_id(std::string id) {
