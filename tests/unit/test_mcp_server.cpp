@@ -4,6 +4,9 @@
 #include "etil/mcp/mcp_server.hpp"
 #include "etil/mcp/session.hpp"
 #include "etil/mcp/json_rpc.hpp"
+#include "etil/manifold/route_spec.hpp"
+#include "etil/manifold/service.hpp"
+#include "etil/manifold/sinks.hpp"
 #include <gtest/gtest.h>
 #include <regex>
 #include <set>
@@ -339,6 +342,31 @@ TEST_F(McpMultiSessionTest, DestroySession) {
     server.destroy_session(id);
     EXPECT_FALSE(server.has_session(id));
     EXPECT_EQ(server.session_count(), 0u);
+}
+
+// Destroying a session cascade-cleans the channel routes it owned, so a
+// session's taps/subscriptions never outlive it (Phase 4 lifetime). Uses a
+// Session-owned route installed directly on the server's ChannelService to
+// stand in for a session-installed tap.
+TEST_F(McpMultiSessionTest, DestroySessionReapsSessionRoutes) {
+    auto id = server.create_session();
+    ASSERT_TRUE(server.has_session(id));
+    ASSERT_NE(server.channels(), nullptr);
+
+    etil::manifold::RouteSpec spec;
+    spec.channel_pattern = "etil.evolution.**";
+    spec.sink = etil::manifold::make_observable_sink_stub();
+    spec.owner.kind = etil::manifold::RouteOwner::Session;
+    spec.owner.session_id = id;
+    auto h = server.channels()->add_route(std::move(spec));
+    ASSERT_TRUE(h.valid());
+    ASSERT_EQ(server.channels()->routes_for_session(id).size(), 1u);
+
+    server.destroy_session(id);
+
+    EXPECT_FALSE(server.has_session(id));
+    EXPECT_EQ(server.channels()->routes_for_session(id).size(), 0u)
+        << "session-owned route survived session destruction";
 }
 
 TEST_F(McpMultiSessionTest, DestroyNonexistentSession) {

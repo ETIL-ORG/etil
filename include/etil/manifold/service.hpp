@@ -137,6 +137,14 @@ public:
     virtual std::vector<RouteHandle>
         routes_for_service(uint64_t service_handle) const = 0;
 
+    /// Reparent every route owned by `service_handle` to RouteOwner::Process
+    /// (immortal) and drop it from BOTH the service and session cascade
+    /// indices. Called when a service <detach>es: its taps must then outlive
+    /// both the service's <unregister> and the registrant session's end.
+    /// The routes themselves keep delivering — only their ownership/cleanup
+    /// bookkeeping changes. No-op for an unknown handle.
+    virtual void orphan_service_routes(uint64_t service_handle) = 0;
+
     /// Obtain a HeapObservable that fires each time a message matching
     /// `channel_pattern` is published. Full wiring lands in Phase 2;
     /// Phase 1 returns nullptr (observable_sink available as a stub).

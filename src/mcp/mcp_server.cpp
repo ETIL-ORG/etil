@@ -330,6 +330,13 @@ std::string McpServer::create_session(const std::string& user_id,
     return id;
 }
 
+void McpServer::reap_session_routes(const std::string& session_id) {
+    if (!channels_ || session_id.empty()) return;
+    for (const auto& h : channels_->routes_for_session(session_id)) {
+        channels_->remove_route(h, nullptr);
+    }
+}
+
 void McpServer::destroy_session(const std::string& session_id) {
     publish_session_event("closed", session_id);
 #ifdef ETIL_MONGODB_ENABLED
@@ -344,11 +351,13 @@ void McpServer::destroy_session(const std::string& session_id) {
 #endif
             audit_log_->log_session_destroy(audit_email, session_id);
         }
+        reap_session_routes(session_id);
         sessions_.erase(session_id);
         return;
     }
 #endif
     std::lock_guard<std::mutex> lock(sessions_mutex_);
+    reap_session_routes(session_id);
     sessions_.erase(session_id);
 }
 
@@ -357,6 +366,7 @@ void McpServer::cleanup_idle_sessions() {
     auto now = std::chrono::steady_clock::now();
     for (auto it = sessions_.begin(); it != sessions_.end(); ) {
         if (now - it->second->last_activity > effective_timeout(*it->second)) {
+            reap_session_routes(it->first);
             it = sessions_.erase(it);
         } else {
             ++it;

@@ -1428,6 +1428,7 @@ nlohmann::json McpServer::tool_kick_session(const nlohmann::json& params) {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
         auto it = sessions_.find(target_id);
         if (it != sessions_.end()) {
+            reap_session_routes(target_id);
             sessions_.erase(it);
             found = true;
         }

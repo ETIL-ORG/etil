@@ -112,6 +112,42 @@ TEST_F(RouteOwnershipTest, MultipleRoutesPerSessionAccumulate) {
     EXPECT_EQ(svc_->routes_for_session("sess-E").size(), 0u);
 }
 
+// orphan_service_routes reparents a service's routes to Process: they leave
+// BOTH cascade indices (so neither <unregister> nor session-end reaps them)
+// but the routes themselves remain live. Backs the <detach> contract.
+TEST_F(RouteOwnershipTest, OrphanServiceRoutesLeavesBothIndices) {
+    auto add_svc = [&](const std::string& pat) {
+        auto spec = make_spec(pat);
+        spec.owner.kind = RouteOwner::Service;
+        spec.owner.session_id = "sess-O";
+        spec.owner.service_handle = 99;
+        return svc_->add_route(std::move(spec));
+    };
+    auto h1 = add_svc("etil.test.o.one");
+    auto h2 = add_svc("etil.test.o.two");
+    ASSERT_TRUE(h1.valid());
+    ASSERT_TRUE(h2.valid());
+    ASSERT_EQ(svc_->routes_for_service(99).size(), 2u);
+    ASSERT_EQ(svc_->routes_for_session("sess-O").size(), 2u);
+
+    svc_->orphan_service_routes(99);
+
+    // Gone from both indices...
+    EXPECT_EQ(svc_->routes_for_service(99).size(), 0u);
+    EXPECT_EQ(svc_->routes_for_session("sess-O").size(), 0u);
+    // ...but the routes still exist: remove_route finds and drops them
+    // without error, and re-orphaning is a no-op.
+    svc_->orphan_service_routes(99);  // idempotent, no crash
+    svc_->remove_route(h1);
+    svc_->remove_route(h2);
+}
+
+TEST_F(RouteOwnershipTest, OrphanUnknownServiceHandleIsNoOp) {
+    svc_->orphan_service_routes(0);        // zero handle guarded
+    svc_->orphan_service_routes(123456);   // unknown handle
+    SUCCEED();
+}
+
 TEST_F(RouteOwnershipTest, EmptySessionIdNotIndexed) {
     // Defensive: kind=Session but session_id empty should not index
     // (would otherwise create an "" bucket).

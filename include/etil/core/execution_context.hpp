@@ -343,6 +343,19 @@ namespace etil::core {
         const std::string& session_id() const { return session_id_; }
         void set_session_id(std::string id);
 
+        // Route-ownership override — non-zero only while a Service Manager
+        // handler dispatch is in flight on this context (set by
+        // ServiceManager::invoke_handler, cleared on return). When set, the
+        // channel route/tap primitives stamp new routes RouteOwner::Service
+        // owned by this service handle, so they cascade-clean on
+        // <unregister> (unless detached) instead of on the registrant
+        // session's end. Zero => ordinary Session/Process ownership. See
+        // docs/claude-design/20260703A-Log-Collector-Lifetime.
+        uint64_t route_owner_service() const { return route_owner_service_; }
+        void set_route_owner_service(uint64_t handle) {
+            route_owner_service_ = handle;
+        }
+
         // Output/error streams (non-owning, defaults to std::cout/std::cerr)
         std::ostream& out() { return *out_; }
         std::ostream& err() { return *err_; }
@@ -544,6 +557,10 @@ namespace etil::core {
 
         // Session id for origin stamping on outbound messages
         std::string session_id_;
+
+        // Non-zero while a service handler dispatch is in flight — see
+        // route_owner_service(). Stamps RouteOwner::Service on new routes.
+        uint64_t route_owner_service_ = 0;
 
         // Output/error streams
         std::ostream* out_ = &std::cout;
