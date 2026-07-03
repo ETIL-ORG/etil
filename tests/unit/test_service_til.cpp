@@ -134,6 +134,76 @@ protected:
         return static_cast<WordImpl*>(xt->as_ptr);
     }
 
+    // Register a minimal file-sink collector under `name` (handler ops:
+    // file-on{path} / anything-else = no-op), tapping etil.evolution.**.
+    // Returns the ServiceHandle (0 on failure) so tests can query the
+    // ChannelService cascade indices. `vp` is a unique var/word prefix so
+    // multiple collectors coexist in the shared bundle.
+    etil::services::ServiceHandle register_file_collector(
+            const std::string& name, const std::string& vp, Session& definer) {
+        const std::string src =
+            ": variable create 0 , ;\n"
+            "variable " + vp + "-h\n"
+            ": " + vp + "-off " + vp + "-h @ dup 0= if drop else "
+                "channel-route-remove 0 " + vp + "-h ! then ;\n"
+            ": " + vp + "-on " + vp + "-off s\" etil.evolution.**\" "
+                "channel-tap-file dup 0= if drop else " + vp + "-h ! then ;\n"
+            ": " + vp + "-handler dup s\" op\" map-get s\" file-on\" s= if "
+                "s\" path\" map-get " + vp + "-on else drop then\n"
+            "  map-new s\" ok\" true map-set s\" \" swap <reply> ;\n";
+        auto* xt = define_in_services(src, vp + "-handler", definer);
+        definer.push_str(name);
+        definer.ctx().data_stack().push(Value::from_xt(xt));
+        if (!prim_svc_register(definer.ctx())) return 0;
+        auto h = definer.ctx().data_stack().pop();
+        if (!h || h->type != Value::Type::Integer) return 0;
+        return static_cast<etil::services::ServiceHandle>(h->as_int);
+    }
+
+    // Invoke a collector op on `caller`. Returns the reply map (or nullptr).
+    HeapMap* call_op(Session& caller, const std::string& name,
+                     const std::string& op, const std::string& path = "") {
+        auto* args = new HeapMap();
+        args->set("op", Value::from(HeapString::create(op)));
+        if (!path.empty())
+            args->set("path", Value::from(HeapString::create(path)));
+        caller.push_str(name);
+        caller.ctx().data_stack().push(Value::from(args));
+        EXPECT_TRUE(prim_svc_call(caller.ctx()));
+        return caller.pop_map();
+    }
+
+    // Publish one evolution event and flush; returns nothing.
+    void publish_evolution(const std::string& channel,
+                           const std::string& payload) {
+        etil::manifold::Message m;
+        m.channel = channel;
+        m.payload = payload;
+        m.payload_type = std::type_index(typeid(std::string));
+        channels_->publish(std::move(m));
+        channels_->flush_for_tests();
+    }
+
+    static std::string slurp(const std::string& path) {
+        std::ifstream ifs(path);
+        if (!ifs.is_open()) return {};
+        return std::string((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    }
+
+    // A collector session that holds the full route-admin + evolution grant.
+    void grant_collector_perms(Session& s) {
+        s.grant_all_services();
+        s.perms.channels_enabled = true;
+        s.perms.channels_route_admin = true;
+        etil::manifold::ChannelGrant g;
+        g.pattern = "etil.evolution.**";
+        g.actions = etil::manifold::ChannelAction::Route |
+                    etil::manifold::ChannelAction::Read;
+        g.effect = etil::manifold::ChannelGrant::Effect::Allow;
+        s.perms.channel_grants.push_back(g);
+    }
+
     std::shared_ptr<etil::manifold::ChannelService> channels_;
     std::unique_ptr<ServiceManager> manager_;
 };
@@ -864,6 +934,94 @@ TEST_F(ServiceTilTest, LogCollectorCrossSession) {
                         std::istreambuf_iterator<char>());
     EXPECT_NE(content.find("xsession-grow-event"), std::string::npos)
         << "cross-session capture failed; content:\n" << content;
+    std::remove(path.c_str());
+}
+
+// --- Phase 4: route lifetime (Service ownership, unregister/detach cascade) --
+
+// A tap installed by a service handler is owned by that SERVICE (not left as
+// an immortal Process route), so it appears in the ChannelService's
+// per-service cascade index keyed by the service handle.
+TEST_F(ServiceTilTest, HandlerTapIsServiceOwned) {
+    Session A(channels_, manager_.get(), "session-A");
+    grant_collector_perms(A);
+    etil::core::set_pipeline_wait_timeout_seconds(2.0);
+
+    auto handle = register_file_collector("log.collector", "lc1", A);
+    ASSERT_NE(handle, 0u);
+    EXPECT_TRUE(channels_->routes_for_service(handle).empty());
+
+    const std::string path = "/tmp/etil-lc-owned.log";
+    std::remove(path.c_str());
+    auto* r = call_op(A, "log.collector", "file-on", path);
+    ASSERT_NE(r, nullptr);
+    EXPECT_FALSE(r->has("error")) << "bundle_err: " << bundle_err_.str();
+    r->release();
+
+    // The handler's tap is Service-owned → indexed under this handle.
+    EXPECT_EQ(channels_->routes_for_service(handle).size(), 1u);
+    std::remove(path.c_str());
+}
+
+// <unregister> cascade-cleans a (non-detached) service's taps: the route is
+// removed from the ChannelService and stops delivering.
+TEST_F(ServiceTilTest, UnregisterReapsServiceTaps) {
+    Session A(channels_, manager_.get(), "session-A");
+    grant_collector_perms(A);
+    etil::core::set_pipeline_wait_timeout_seconds(2.0);
+
+    auto handle = register_file_collector("log.collector", "lc2", A);
+    ASSERT_NE(handle, 0u);
+
+    const std::string path = "/tmp/etil-lc-unreg.log";
+    std::remove(path.c_str());
+    call_op(A, "log.collector", "file-on", path)->release();
+    ASSERT_EQ(channels_->routes_for_service(handle).size(), 1u);
+
+    // Unregister by handle (owner session A).
+    A.ctx().data_stack().push(Value(static_cast<int64_t>(handle)));
+    ASSERT_TRUE(prim_svc_unregister(A.ctx()));
+
+    // The tap is gone from the index...
+    EXPECT_TRUE(channels_->routes_for_service(handle).empty());
+    // ...and truly removed: a subsequent evolution event is NOT captured.
+    publish_evolution("etil.evolution.substitute", "after-unregister");
+    EXPECT_EQ(slurp(path).find("after-unregister"), std::string::npos)
+        << "tap still delivered after <unregister>";
+    std::remove(path.c_str());
+}
+
+// <detach> reparents the service's taps to immortal Process ownership: they
+// survive BOTH the detach-index drop and a later <unregister>, and keep
+// delivering — the "fleet-wide collector outlives its registrant" contract.
+TEST_F(ServiceTilTest, DetachKeepsTapsPastUnregister) {
+    Session A(channels_, manager_.get(), "session-A");
+    grant_collector_perms(A);
+    etil::core::set_pipeline_wait_timeout_seconds(2.0);
+
+    auto handle = register_file_collector("log.collector", "lc3", A);
+    ASSERT_NE(handle, 0u);
+
+    const std::string path = "/tmp/etil-lc-detach.log";
+    std::remove(path.c_str());
+    call_op(A, "log.collector", "file-on", path)->release();
+    ASSERT_EQ(channels_->routes_for_service(handle).size(), 1u);
+
+    // Detach: routes orphaned out of both cascade indices...
+    A.ctx().data_stack().push(Value(static_cast<int64_t>(handle)));
+    ASSERT_TRUE(prim_svc_detach(A.ctx()));
+    EXPECT_TRUE(channels_->routes_for_service(handle).empty());
+    // ...but the tap still delivers (route alive, just immortal now).
+    publish_evolution("etil.evolution.grow", "after-detach");
+    EXPECT_NE(slurp(path).find("after-detach"), std::string::npos)
+        << "detach dropped the live tap";
+
+    // Unregister the detached service: taps must survive.
+    A.ctx().data_stack().push(Value(static_cast<int64_t>(handle)));
+    ASSERT_TRUE(prim_svc_unregister(A.ctx()));
+    publish_evolution("etil.evolution.grow", "after-detach-unregister");
+    EXPECT_NE(slurp(path).find("after-detach-unregister"), std::string::npos)
+        << "detached tap was reaped by <unregister>";
     std::remove(path.c_str());
 }
 

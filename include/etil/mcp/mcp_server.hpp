@@ -182,6 +182,13 @@ public:
     /// Destroy a session by ID.  No-op if the ID doesn't exist.
     void destroy_session(const std::string& session_id);
 
+    /// Cascade-clean every RouteOwner::Session route (session taps, live
+    /// reply subscriptions) and every non-detached RouteOwner::Service
+    /// route the session registered, so a session's channel wiring never
+    /// outlives it. No-op when channels_ is null. Call while holding
+    /// sessions_mutex_, before erasing the session.
+    void reap_session_routes(const std::string& session_id);
+
     /// Remove sessions that have been idle longer than SESSION_IDLE_TIMEOUT.
     void cleanup_idle_sessions();
 

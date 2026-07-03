@@ -322,6 +322,36 @@ public:
         return it->second;
     }
 
+    void orphan_service_routes(uint64_t service_handle) override {
+        if (service_handle == 0) return;
+        absl::MutexLock lock(&mu_);
+        auto svit = routes_by_service_.find(service_handle);
+        if (svit == routes_by_service_.end()) return;
+        // Snapshot then clear the service index for this handle.
+        std::vector<RouteHandle> handles = std::move(svit->second);
+        routes_by_service_.erase(svit);
+        for (const auto& h : handles) {
+            auto rit = routes_.find(h.id);
+            if (rit == routes_.end()) continue;
+            auto& owner = rit->second->spec.owner;
+            // Drop it from the registrant-session index so session-end no
+            // longer cascades it, then reparent to immortal Process.
+            if (!owner.session_id.empty()) {
+                auto sit = routes_by_session_.find(owner.session_id);
+                if (sit != routes_by_session_.end()) {
+                    auto& v = sit->second;
+                    v.erase(std::remove_if(v.begin(), v.end(),
+                                [&](const RouteHandle& x) { return x == h; }),
+                            v.end());
+                    if (v.empty()) routes_by_session_.erase(sit);
+                }
+            }
+            owner.kind = RouteOwner::Process;
+            owner.session_id.clear();
+            owner.service_handle = 0;
+        }
+    }
+
     std::shared_ptr<etil::core::HeapObservable>
     observe(const std::string& pattern,
             const etil::mcp::RolePermissions* principal) override {

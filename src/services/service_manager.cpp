@@ -237,6 +237,7 @@ ServiceHandle ServiceManager::register_handler(
 
 bool ServiceManager::unregister_handler(ServiceHandle handle) {
     std::string name;
+    bool detached = false;
     {
         std::lock_guard<std::mutex> lock(services_mu_);
         auto it = handle_to_name_.find(handle);
@@ -246,11 +247,22 @@ bool ServiceManager::unregister_handler(ServiceHandle handle) {
 
         auto sit = services_.find(name);
         if (sit == services_.end()) return false;  // shouldn't happen
+        detached = sit->second && sit->second->detached;
         // Just drop the registry's shared_ptr. If a dispatch is in flight
         // it holds its own shared_ptr copy, so the entry (and its xt ref,
         // released by ~ServiceEntry) stays alive until that dispatch
         // returns — this is the SM1 use-after-free fix.
         services_.erase(sit);
+    }
+
+    // Cascade-clean the routes/taps this service installed (RouteOwner::
+    // Service). A detached service already orphaned its routes to Process
+    // at detach time, so we skip the reap and let them outlive us. Done
+    // outside services_mu_ so we don't hold it across the channel mutex.
+    if (!detached && channels_) {
+        for (const auto& h : channels_->routes_for_service(handle)) {
+            channels_->remove_route(h, nullptr);
+        }
     }
 
     audit(kAuditUnregistered, name, "");
@@ -296,6 +308,13 @@ bool ServiceManager::set_detached(ServiceHandle handle) {
         if (sit == services_.end() || !sit->second) return false;
         sit->second->detached = true;
         name_for_audit = it->second;
+    }
+    // Reparent this service's routes to immortal Process ownership so they
+    // survive BOTH a later <unregister> and the registrant session's end —
+    // that is what "detached / fleet-wide collector" means. Done outside
+    // services_mu_ to keep it off the channel mutex path.
+    if (channels_) {
+        channels_->orphan_service_routes(handle);
     }
     audit(kAuditDetached, name_for_audit, "");
     return true;
@@ -495,9 +514,12 @@ bool ServiceManager::invoke_handler(const ServiceEntry& entry,
         etil::core::ExecutionContext* ctx;
         const etil::mcp::RolePermissions* prev_perms;
         std::string prev_sid;
+        uint64_t prev_route_owner;
         CtxStateGuard(etil::core::ExecutionContext* c)
-            : ctx(c), prev_perms(c->permissions()), prev_sid(c->session_id()) {}
+            : ctx(c), prev_perms(c->permissions()), prev_sid(c->session_id()),
+              prev_route_owner(c->route_owner_service()) {}
         ~CtxStateGuard() {
+            ctx->set_route_owner_service(prev_route_owner);
             ctx->set_session_id(std::move(prev_sid));
             ctx->set_permissions(prev_perms);
         }
@@ -509,6 +531,11 @@ bool ServiceManager::invoke_handler(const ServiceEntry& entry,
     ctx.set_permissions(entry.owner_standalone ? nullptr
                                                : &entry.owner_permissions);
     ctx.set_session_id(entry.owner_session_id);
+    // Routes/taps the handler installs are owned by THIS service, so they
+    // cascade-clean on <unregister> (unless detached) rather than leaking
+    // as immortal Process routes. Nested handler-calls-handler restores the
+    // outer service's handle via prev_route_owner on unwind.
+    ctx.set_route_owner_service(entry.handle);
     CurrentRequestGuard req_guard(&req);
 
     // Decode the request payload (JSON string) into a HeapMap and push

@@ -55,6 +55,28 @@ namespace {
 
 // --- helpers ----------------------------------------------------------------
 
+// Derive the ownership stamp for a route being installed from TIL, so the
+// ChannelService cascade-cleanup indices reap it at the right time:
+//   - inside a service handler dispatch (ctx.route_owner_service() != 0):
+//     RouteOwner::Service, so <unregister>/<detach> govern its lifetime;
+//   - inside a session (session_id set): RouteOwner::Session, reaped when
+//     that session ends;
+//   - otherwise (standalone REPL / C++ bootstrap): RouteOwner::Process
+//     (the struct default), i.e. immortal.
+// See docs/claude-design/20260703A-Log-Collector-Lifetime.
+RouteOwnership derive_route_owner(const ExecutionContext& ctx) {
+    RouteOwnership owner;
+    if (ctx.route_owner_service() != 0) {
+        owner.kind = RouteOwner::Service;
+        owner.service_handle = ctx.route_owner_service();
+        owner.session_id = ctx.session_id();
+    } else if (!ctx.session_id().empty()) {
+        owner.kind = RouteOwner::Session;
+        owner.session_id = ctx.session_id();
+    }
+    return owner;
+}
+
 std::string pop_string(ExecutionContext& ctx, bool* ok) {
     *ok = false;
     auto opt = ctx.data_stack().pop();
@@ -352,6 +374,7 @@ bool prim_channel_route_add(ExecutionContext& ctx) {
     RouteSpec spec;
     spec.channel_pattern = pattern;
     spec.sink = std::move(sink);
+    spec.owner = derive_route_owner(ctx);
     auto handle = svc->add_route(std::move(spec), ctx.permissions());
     ctx.data_stack().push(Value(static_cast<int64_t>(handle.id)));
     return true;
@@ -393,6 +416,7 @@ bool prim_channel_tap_file(ExecutionContext& ctx) {
     RouteSpec spec;
     spec.channel_pattern = pattern;
     spec.sink = make_file_sink(path);
+    spec.owner = derive_route_owner(ctx);
     auto h = svc->add_route(std::move(spec), ctx.permissions());
     ctx.data_stack().push(Value(static_cast<int64_t>(h.id)));
     return true;
@@ -1286,6 +1310,7 @@ bool prim_channel_tap_nats(ExecutionContext& ctx) {
     spec.channel_pattern = std::move(pattern);
     spec.transforms.push_back(std::move(codec_xform));
     spec.sink = std::move(sink);
+    spec.owner = derive_route_owner(ctx);
 
     auto h = svc->add_route(std::move(spec), ctx.permissions());
     if (!h.valid()) {
@@ -1340,6 +1365,7 @@ bool prim_channel_tap_amqp(ExecutionContext& ctx) {
     spec.channel_pattern = std::move(pattern);
     spec.transforms.push_back(std::move(codec_xform));
     spec.sink = std::move(sink);
+    spec.owner = derive_route_owner(ctx);
 
     auto h = svc->add_route(std::move(spec), ctx.permissions());
     if (!h.valid()) {
