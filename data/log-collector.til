@@ -1,0 +1,89 @@
+# Copyright (c) 2026 Mark Deazley. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# log-collector.til — high-level evolution-logging sink control (Manifold).
+#
+# "Logging as a service" mechanism layer. Two INDEPENDENT sinks — a file
+# sink and an MQ (NATS broker) sink — each tap a channel pattern (default
+# etil.evolution.**) and fan matching events out. Sinks live on the
+# server-wide ChannelService, so a tap installed from any session collects
+# matching events from EVERY session on this server.
+#
+# Load once (loader buffers, so multi-line colon defs are fine):
+#     include data/log-collector.til
+# Then drive it:
+#     s" /tmp/evo.log" log-file-on              # start file sink
+#     log-file-off                              # stop it
+#     s" nats://127.0.0.1:4222" s" json" log-mq-on   # start MQ sink (needs NATS build)
+#     log-mq-off
+#     s" etil.evolution.substitute.**" log-collect!  # narrow, then re-arm a sink
+#     log-status
+#
+# Notes:
+#   - The two sinks are independent: enabling/disabling one never touches
+#     the other.
+#   - log-collect! changes the pattern used by SUBSEQUENT taps. Re-run
+#     log-file-on / log-mq-on to re-arm an already-active sink on the new
+#     pattern (each -on removes its own prior tap first, so re-running is
+#     safe and idempotent).
+#   - Evolution channels only emit when the evolution logger is turned on
+#     (level + category mask). A silent file/MQ means the producer isn't
+#     logging, not that the sink failed.
+#   - ETIL reminder: '#' comments only; `if` needs a Boolean on TOS (we
+#     derive it with `dup 0=`).
+
+variable _log-file-h       # file-sink route handle (0 = off)
+variable _log-mq-h         # MQ-sink route handle (0 = off)
+variable _log-pattern      # channel pattern currently collected
+
+# Default: collect every evolution category.
+s" etil.evolution.**" _log-pattern !
+
+# log-collect! ( pattern-str -- )   set the pattern future taps will use
+: log-collect!  _log-pattern ! ;
+
+# --- File sink (independent) ----------------------------------------------
+
+# log-file-off ( -- )   remove the file sink if one is active
+: log-file-off
+  _log-file-h @ dup 0= if
+    drop
+  else
+    channel-route-remove 0 _log-file-h !
+  then ;
+
+# log-file-on ( path-str -- )   (re)tap _log-pattern to a file sink at path
+#   Only stores a real handle: a failed tap (0/false) leaves the sink off.
+: log-file-on
+  log-file-off
+  _log-pattern @
+  channel-tap-file
+  dup 0= if drop else _log-file-h ! then ;
+
+# --- MQ sink (independent) -------------------------------------------------
+
+# log-mq-off ( -- )   remove the MQ sink if one is active
+: log-mq-off
+  _log-mq-h @ dup 0= if
+    drop
+  else
+    channel-route-remove 0 _log-mq-h !
+  then ;
+
+# log-mq-on ( url-str codec-str -- )   (re)tap _log-pattern to a NATS sink
+#   codec is one of: json | msgpack | cbor | raw
+#   Only stores a real handle: a failed connect (0/false) leaves the sink off.
+: log-mq-on
+  log-mq-off
+  _log-pattern @
+  channel-tap-nats
+  dup 0= if drop else _log-mq-h ! then ;
+
+# --- Status ----------------------------------------------------------------
+
+# log-status ( -- )   print pattern + which sinks are active (handle or off)
+: log-status
+  ." log-collector" cr
+  ."   pattern: " _log-pattern @ s. cr
+  ."   file:    " _log-file-h @ dup 0= if drop ." off" else . then cr
+  ."   mq:      " _log-mq-h @ dup 0= if drop ." off" else . then cr ;

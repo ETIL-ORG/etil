@@ -357,8 +357,19 @@ endif()
 # The inline FetchContent below is the fallback when find_package doesn't
 # find the prefix install — matches the pattern of other optional deps.
 if(ETIL_BUILD_NATS_SINK AND NOT ETIL_WASM_TARGET)
-    find_package(nats QUIET CONFIG)
-    if(NOT nats_FOUND)
+    # nats.c installs its CMake package as `cnats` (NOT `nats`) and exports
+    # targets cnats::nats_static (static) and cnats::nats (shared). We build
+    # static (NATS_BUILD_STATIC=ON), so map the canonical alias nats::nats —
+    # which src/CMakeLists.txt links against — onto cnats::nats_static.
+    find_package(cnats QUIET CONFIG)
+    if(cnats_FOUND)
+        message(STATUS "Using pre-built nats.c (cnats package)")
+        if(TARGET cnats::nats_static AND NOT TARGET nats::nats)
+            add_library(nats::nats ALIAS cnats::nats_static)
+        elseif(TARGET cnats::nats AND NOT TARGET nats::nats)
+            add_library(nats::nats ALIAS cnats::nats)
+        endif()
+    else()
         FetchContent_Declare(
             nats_c
             URL https://github.com/nats-io/nats.c/archive/refs/tags/v3.8.2.tar.gz
@@ -381,11 +392,12 @@ if(ETIL_BUILD_NATS_SINK AND NOT ETIL_WASM_TARGET)
         set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
         FetchContent_MakeAvailable(nats_c)
         set(BUILD_TESTING ${_saved_BUILD_TESTING} CACHE BOOL "" FORCE)
+        # In-tree FetchContent build exposes the target as nats_static.
         if(TARGET nats_static AND NOT TARGET nats::nats)
             add_library(nats::nats ALIAS nats_static)
+        elseif(TARGET cnats::nats_static AND NOT TARGET nats::nats)
+            add_library(nats::nats ALIAS cnats::nats_static)
         endif()
-    else()
-        message(STATUS "Using pre-built nats.c")
     endif()
 endif()
 

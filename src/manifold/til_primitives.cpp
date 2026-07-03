@@ -1222,6 +1222,23 @@ bool prim_channel_perm_list(ExecutionContext& ctx) {
     return true;
 }
 
+// S4: attaching a broker sink/source (tap/source/notify) is a "very
+// dangerous" capability — it can move channel traffic off-box or ingest
+// unauthenticated traffic. The channels_network_sink flag exists and is
+// parsed but was never enforced (Denied_NetworkSinkRequired was never
+// returned). Enforce it at every network-sink install point. Standalone
+// (null perms) is exempt, matching the rest of the RBAC surface.
+static bool require_network_sink(ExecutionContext& ctx, const char* word_name) {
+    auto* perms = ctx.permissions();
+    if (!perms) return true;  // standalone
+    if (perms->channels_network_sink) return true;
+    ctx.err() << "Error: " << word_name
+              << ": network sink not permitted "
+                 "(role.channels_network_sink=false)\n"
+                 "  Fix: set role flag  channels_network_sink: true  in roles.json\n";
+    return false;
+}
+
 // --- channel-tap-nats ( url codec pattern -- handle ) -----------------------
 //
 // Install a NATS broker sink on `pattern` that serializes via `codec`
@@ -1243,6 +1260,7 @@ bool prim_channel_tap_nats(ExecutionContext& ctx) {
         ctx.err() << "Error: channel-tap-nats: no channel service\n";
         return false;
     }
+    if (!require_network_sink(ctx, "channel-tap-nats")) return false;
 
     auto codec_xform = resolve_codec(codec);
     if (!codec_xform) {
@@ -1297,6 +1315,7 @@ bool prim_channel_tap_amqp(ExecutionContext& ctx) {
         ctx.err() << "Error: channel-tap-amqp: no channel service\n";
         return false;
     }
+    if (!require_network_sink(ctx, "channel-tap-amqp")) return false;
 
     auto codec_xform = resolve_codec(codec);
     if (!codec_xform) {
@@ -1375,6 +1394,7 @@ bool prim_channel_source_nats(ExecutionContext& ctx) {
         ctx.err() << "Error: channel-source-nats: no channel service\n";
         return false;
     }
+    if (!require_network_sink(ctx, "channel-source-nats")) return false;
     if (codec.empty()) codec = "json";
     if (codec != "json" && codec != "msgpack" && codec != "cbor" && codec != "raw") {
         ctx.err() << "Error: channel-source-nats: unknown codec '"
@@ -1412,6 +1432,7 @@ bool prim_channel_source_amqp(ExecutionContext& ctx) {
         ctx.err() << "Error: channel-source-amqp: no channel service\n";
         return false;
     }
+    if (!require_network_sink(ctx, "channel-source-amqp")) return false;
     if (codec.empty()) codec = "json";
     if (codec != "json" && codec != "msgpack" && codec != "cbor" && codec != "raw") {
         ctx.err() << "Error: channel-source-amqp: unknown codec '"
@@ -1448,6 +1469,8 @@ bool mcp_notify_common(ExecutionContext& ctx, bool use_amqp) {
         ctx.err() << "Error: mcp-notify-*: no channel service\n";
         return false;
     }
+    if (!require_network_sink(ctx, use_amqp ? "mcp-notify-amqp"
+                                            : "mcp-notify-nats")) return false;
     BrokerSinkConfig cfg;
     cfg.broker_url = std::move(url);
     cfg.codec = "json";
