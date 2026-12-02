@@ -23,8 +23,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-WORKSPACE_DIR="$(cd "$PROJECT_DIR/.." && pwd)"
-REPL="${ETIL_REPL:-$WORKSPACE_DIR/build/bin/etil_repl}"
+REPL="${ETIL_REPL:-$PROJECT_DIR/build/bin/etil_repl}"
 
 if [[ ! -x "$REPL" ]]; then
     echo "REPL not found at $REPL — build release first" >&2

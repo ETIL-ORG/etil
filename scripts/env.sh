@@ -21,8 +21,9 @@ _ETIL_ENV_LOADED=1
 ETIL_SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ETIL_PROJECT_DIR="$(cd "$ETIL_SCRIPTS_DIR/.." && pwd)"
 ETIL_WORKSPACE_DIR="$(cd "$ETIL_PROJECT_DIR/.." && pwd)"
-ETIL_BUILD_DEBUG_DIR="$ETIL_WORKSPACE_DIR/build-debug"
-ETIL_BUILD_RELEASE_DIR="$ETIL_WORKSPACE_DIR/build"
+# Build trees live inside the project (gitignored), not in the workspace.
+ETIL_BUILD_DEBUG_DIR="$ETIL_PROJECT_DIR/build-debug"
+ETIL_BUILD_RELEASE_DIR="$ETIL_PROJECT_DIR/build"
 
 # --- Pre-built dependencies ---
 ETIL_DEPS_PREFIX="${ETIL_DEPS_PREFIX:-$ETIL_WORKSPACE_DIR/lib}"
