@@ -92,7 +92,7 @@ build_target() {
 
     # Build
     local start=$SECONDS
-    ninja -C "$build_dir"
+    ninja -j "$ETIL_JOBS" -C "$build_dir"
     local elapsed=$((SECONDS - start))
     etil_log "$build_type build completed in ${elapsed}s"
 }

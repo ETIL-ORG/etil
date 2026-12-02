@@ -1,7 +1,7 @@
 # CI Uses the Project Scripts
 
 **Date:** 2026-12-02
-**Status:** Design — approved direction (option C), not yet implemented
+**Status:** Implemented — ETIL v2.19.2 + etil-ci (see §6 for rollout)
 **Follows:** `20261202A-build-dirs-in-project` (v2.19.1, build trees moved into the project)
 **Repos touched:** `evolutionary-til` (this repo) and `etil-ci` (the private CI server)
 
@@ -58,10 +58,10 @@ would fix the symptom and keep the duplication. This design removes it.
 
 | CI job | Steps after the change |
 |---|---|
-| `build <mode>` | `scripts/build.sh <mode>` → `scripts/test.sh <mode>` |
-| `clean <mode>` | `scripts/build.sh <mode> --clean` → `scripts/test.sh <mode>` |
+| `build <mode>` | `scripts/build-deps.sh <mode>` → `scripts/build.sh <mode>` → `scripts/test.sh <mode>` |
+| `clean <mode>` | `scripts/build-deps.sh <mode>` → `scripts/build.sh <mode> --clean` → `scripts/test.sh <mode>` |
 | `test <mode> [filter]` | `scripts/test.sh <mode> [--filter <regex>]` |
-| `deploy [skip_build]` | `scripts/build.sh release` → `scripts/test.sh release` → `scripts/deploy.sh --local-deploy [--skip-build]` (the build/test pair is omitted when `skip_build`) |
+| `deploy [skip_build]` | `scripts/build-deps.sh release` → `scripts/build.sh release` → `scripts/test.sh release` → `scripts/deploy.sh --local-deploy` (`skip_build` omits the first three; `deploy.sh` still brings the release binary up to date, as today) |
 | `pipeline` | `scripts/build-deps.sh all` → `scripts/build.sh all` → `scripts/test.sh all` → `scripts/deploy.sh --local-deploy` |
 | `tui-build` | unchanged (already script-based) |
 
@@ -115,8 +115,13 @@ ETIL_JOBS="${ETIL_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 ```
 
 and `build.sh` (`ninja -j "$ETIL_JOBS"`), `test.sh` (default `--parallel`) and
-`ci/deps/build-deps.sh` (`ninja -j "$ETIL_JOBS"`, falling back to its current 4
-when run without `env.sh`) use it. Local behaviour is unchanged; CI sets
+`ci/deps/build-deps.sh` use it. The deps script honours `ETIL_JOBS` only when it
+is in the *environment* (`env.sh` does not export it): dependencies then build
+one at a time (`ninja -j1`), each with `ETIL_JOBS` jobs
+(`CMAKE_BUILD_PARALLEL_LEVEL`), so the peak is about `ETIL_JOBS` compiles. The
+deployment host has 2 CPUs and about 3 GB of RAM shared with production, so a
+superbuild at `ETIL_JOBS`² would be too much. Without it the script keeps its
+historical `-j4`. Local behaviour is unchanged; CI sets
 `ETIL_JOBS=2`.
 
 ### 4.4 Test retries are dropped
@@ -161,7 +166,7 @@ test invocation, Docker image build, compose deploy — comes from this repo.
 1. `scripts/env.sh`: `ETIL_JOBS` (§4.3).
 2. `scripts/build.sh`: `ninja -j "$ETIL_JOBS"`.
 3. `scripts/test.sh`: default `PARALLEL="$ETIL_JOBS"`.
-4. `ci/deps/build-deps.sh`: `ninja -j "${ETIL_JOBS:-4}"`.
+4. `ci/deps/build-deps.sh`: honour `ETIL_JOBS` from the environment (§4.3).
 
 ### 5.2 etil-ci
 
