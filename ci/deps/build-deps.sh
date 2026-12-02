@@ -56,7 +56,16 @@ for MODE in $MODES; do
         -S "$SCRIPT_DIR" \
         -B "$BUILD_DIR"
 
-    ninja -j4 -C "$BUILD_DIR"
+    # ETIL_JOBS, when present in the ENVIRONMENT, bounds the whole build at
+    # about ETIL_JOBS compiles: dependencies build one at a time (-j1), each
+    # with ETIL_JOBS jobs (CMAKE_BUILD_PARALLEL_LEVEL). CI sets 2 on a small
+    # host. scripts/env.sh does not export ETIL_JOBS, so a local run without
+    # it keeps the historical -j4 and per-dependency default parallelism.
+    if [ -n "${ETIL_JOBS:-}" ]; then
+        CMAKE_BUILD_PARALLEL_LEVEL="$ETIL_JOBS" ninja -j1 -C "$BUILD_DIR"
+    else
+        ninja -j4 -C "$BUILD_DIR"
+    fi
 
     echo "--- $MODE complete ---"
     echo ""

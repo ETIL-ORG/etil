@@ -8,7 +8,7 @@
 #   release     Test release build
 #   all         Test both
 #   --filter    CTest -R regex filter
-#   --parallel  CTest -j level (default: number of CPUs)
+#   --parallel  CTest -j level (default: $ETIL_JOBS, i.e. number of CPUs)
 
 set -euo pipefail
 
@@ -20,7 +20,7 @@ etil_require_cmd ctest
 # --- Parse args ---
 TARGET="debug"
 FILTER=""
-PARALLEL=$(nproc 2>/dev/null || echo 4)
+PARALLEL="$ETIL_JOBS"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in

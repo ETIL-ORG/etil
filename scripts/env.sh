@@ -25,6 +25,12 @@ ETIL_WORKSPACE_DIR="$(cd "$ETIL_PROJECT_DIR/.." && pwd)"
 ETIL_BUILD_DEBUG_DIR="$ETIL_PROJECT_DIR/build-debug"
 ETIL_BUILD_RELEASE_DIR="$ETIL_PROJECT_DIR/build"
 
+# --- Parallelism ---
+# Parallel build/test jobs for build.sh (ninja -j) and test.sh (ctest -j).
+# Defaults to the CPU count. Set it where nproc overstates what is available,
+# e.g. inside a CPU/memory-limited container (CI sets ETIL_JOBS=2).
+ETIL_JOBS="${ETIL_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+
 # --- Pre-built dependencies ---
 ETIL_DEPS_PREFIX="${ETIL_DEPS_PREFIX:-$ETIL_WORKSPACE_DIR/lib}"
 ETIL_DEPS_DEBUG_DIR="$ETIL_DEPS_PREFIX/debug"
