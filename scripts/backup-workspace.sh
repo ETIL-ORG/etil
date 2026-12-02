@@ -31,8 +31,8 @@ echo "Backing up: $BACKUP_SOURCE"
 echo "Writing to: $ARCHIVE_PATH"
 
 tar -czf "$ARCHIVE_PATH" -C "$BACKUP_SOURCE" \
-    --exclude='./build' \
-    --exclude='./build-debug' \
+    --exclude='./evolutionary-til/build' \
+    --exclude='./evolutionary-til/build-debug' \
     --exclude='./evolutionary-til/cmake-build-*' \
     --exclude='./evolutionary-til/out' \
     --exclude='./evolutionary-til/_deps' \
