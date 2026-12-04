@@ -39,6 +39,12 @@ jobs:
         with:
           packages: build-essential cmake ninja-build ccache llvm-18-dev libllvm18 libtbb-dev libssl-dev libopenblas-dev liblapacke-dev
           version: 1.0
+          # Run the packages' install scripts on a cache restore too. Without
+          # them update-alternatives never runs, libopenblas.so/liblapack.so are
+          # dangling links into /etc/alternatives, find_package(BLAS) fails, and
+          # the build falls back to FetchContent OpenBLAS -- whose getarch
+          # cannot configure on some runner CPUs (seen on an AVX512-BF16 AMD host).
+          execute_install_scripts: true
 
       - name: Restore ccache
         uses: actions/cache@v4
