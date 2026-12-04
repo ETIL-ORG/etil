@@ -84,7 +84,7 @@ fi
 # --- Build needed modes ---
 for m in $MODES_TO_BUILD; do
     etil_log "Building $m dependencies → $ETIL_DEPS_PREFIX/$m"
-    "$ETIL_PROJECT_DIR/ci/deps/build-deps.sh" "$ETIL_DEPS_PREFIX" "$m"
+    bash "$ETIL_PROJECT_DIR/ci/deps/build-deps.sh" "$ETIL_DEPS_PREFIX" "$m"
 done
 
 etil_log "Dependencies built successfully"
