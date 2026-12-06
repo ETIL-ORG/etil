@@ -66,9 +66,25 @@ jobs:
           ccache --zero-stats
           ccache --show-config | grep -E 'cache_dir|max_size|compression'
 
+      # DIAGNOSTIC (temporary): why does find_package(BLAS) miss the system
+      # OpenBLAS on an apt-cache hit?
+      - name: Diagnose BLAS (temporary)
+        run: |
+          set -x
+          ls -l /usr/lib/x86_64-linux-gnu/ | grep -E 'blas|lapack' || true
+          ls -l /usr/lib/x86_64-linux-gnu/openblas-pthread/ || true
+          ls -l /etc/alternatives/ | grep -E 'blas|lapack' || true
+          ls -l /var/lib/dpkg/alternatives/ | grep -E 'blas|lapack' || true
+          update-alternatives --display libblas.so-x86_64-linux-gnu || true
+          update-alternatives --display libopenblas.so-x86_64-linux-gnu || true
+          update-alternatives --display liblapack.so-x86_64-linux-gnu || true
+          dpkg -l | grep -E 'blas|lapack' || true
+          ls ~/cache-apt-pkgs/ | head -50 || true
+
       - name: Configure
         run: |
           cmake -B build -GNinja \
+            --debug-find-pkg=BLAS,LAPACK \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
