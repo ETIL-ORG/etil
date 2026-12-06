@@ -34,6 +34,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # libopenblas-dev's postinst registers ONE update-alternatives group:
+      # libopenblas.so, openblas_config.h, cblas/f77blas headers and
+      # cmake/openblas/OpenBLASConfig.cmake. A cached-apt restore does not
+      # recreate the empty cmake/openblas directory, that one link fails, and
+      # the whole group is left as *.dpkg-tmp -- FindBLAS then misses the
+      # system OpenBLAS and the build falls back to FetchContent OpenBLAS,
+      # whose getarch fails on some AMD runner CPUs. Create it first.
+      - name: Prepare OpenBLAS alternatives directory
+        run: sudo mkdir -p /usr/lib/x86_64-linux-gnu/cmake/openblas
+
       - name: Install dependencies (cached apt)
         uses: awalsh128/cache-apt-pkgs-action@v1
         with:
