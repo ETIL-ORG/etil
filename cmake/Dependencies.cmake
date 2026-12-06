@@ -293,8 +293,13 @@ if(NOT ETIL_WASM_TARGET)
     # up Ubuntu's install at /usr/lib/x86_64-linux-gnu/libopenblas.* without
     # needing pkg-config gymnastics.
     set(BLA_VENDOR OpenBLAS)
-    find_package(BLAS QUIET)
-    find_package(LAPACK QUIET)
+    # Not QUIET: when the system library is missed, CMake's "Could NOT find"
+    # line says why. A silent miss sent CI to the FetchContent fallback for
+    # months (GitHub OpenBLAS getarch failures, fixed in ci.yml 2026-12-06).
+    find_package(BLAS)
+    find_package(LAPACK)
+    message(STATUS "BLAS: found=${BLAS_FOUND} libs=${BLAS_LIBRARIES}; "
+                   "LAPACK: found=${LAPACK_FOUND} libs=${LAPACK_LIBRARIES}")
     if(NOT BLAS_FOUND OR NOT LAPACK_FOUND)
         FetchContent_Declare(
             OpenBLAS
