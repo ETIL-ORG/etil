@@ -293,6 +293,17 @@ if(NOT ETIL_WASM_TARGET)
     # up Ubuntu's install at /usr/lib/x86_64-linux-gnu/libopenblas.* without
     # needing pkg-config gymnastics.
     set(BLA_VENDOR OpenBLAS)
+    # Debian/Ubuntu install the real library under <arch>/openblas-pthread/
+    # and expose libopenblas.so only through update-alternatives. Search the
+    # real directory too, so a half-configured alternative cannot hide it:
+    # GitHub runners restoring a cached apt install were left with only
+    # libopenblas.so.dpkg-tmp, FindBLAS missed the system library, and the
+    # FetchContent fallback's getarch then failed on some AMD CPUs.
+    if(CMAKE_LIBRARY_ARCHITECTURE AND
+       EXISTS "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}/openblas-pthread")
+        list(APPEND CMAKE_LIBRARY_PATH
+             "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}/openblas-pthread")
+    endif()
     # Not QUIET: when the system library is missed, CMake's "Could NOT find"
     # line says why. A silent miss sent CI to the FetchContent fallback for
     # months (docs/claude-design/20261202B, GitHub OpenBLAS getarch failures).
